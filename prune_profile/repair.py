@@ -560,18 +560,29 @@ def strip_flagged_entries(path, removals):
 
 
 def write_onniscent_wic(path, flipped, granted, dropped, normalized,
-                        already_on, synthesized, dest_env):
+                        already_on, synthesized, dest_env,
+                        created_from_scratch=False):
     """Write the onniscent what-is-changed report: FLIPPED (turned ON),
     GRANTED (added ON), DROPPED (rejected by the deploy, removed),
     NORMALIZED (read-only fields rewritten to editable=false), ALREADY ON
     and SYNTHESIZED DEFAULTS. Per-section counts for the first two, full
-    member list for the dropped ones. Returns the path."""
+    member list for the dropped ones. ``created_from_scratch`` marks a run
+    whose destination profile did not exist (the deploy creates it). Returns
+    the path."""
     total_flipped = sum(flipped.values())
     total_granted = sum(granted.values())
     lines = [
         'WHAT IS CHANGED - onniscent (destination: %s)' % dest_env,
         '=' * 78,
         '',
+    ]
+    if created_from_scratch:
+        lines += [
+            'The destination profile did not exist: it was CREATED FROM',
+            'SCRATCH (empty profile + full-access grants).',
+            '',
+        ]
+    lines += [
         'The profile was brought to FULL access. Every permission entry',
         'already present was turned ON (FLIPPED); every org element missing',
         'from the profile was added ON (GRANTED); entries the deploy rejected',

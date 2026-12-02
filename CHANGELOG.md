@@ -5,6 +5,29 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.2] - 2026-12-02
+
+### Fixed
+
+- **Clear errors for missing/unauthenticated orgs**: a wrong `-do`/`-so`
+  alias or username now aborts with a readable message built from the
+  Salesforce CLI error envelope (`sf NamedOrgNotFoundError: No authorization
+  information found for <org> ... Did you mean "..."?`) instead of a generic
+  `org display returned no username/apiVersion` or a raw JSON blob from the
+  deploy start (`deploy start returned no job id: {...}`). The destination
+  org is now resolved up front in every flow, so a bad `-do` fails fast
+  instead of after the whole pipeline.
+- **`--onniscent` with a missing `-dp`**: the destination Profile is no
+  longer required to exist. When `readMetadata` reports it as not found, the
+  run warns (non-blocking), starts from an empty profile whose userLicense
+  is taken from the connecting user's profile (fallback `Salesforce`) and
+  grants the full-access universe from scratch; the what-is-changed report
+  marks the profile as CREATED FROM SCRATCH. The deploy creates it. Any
+  other retrieve error still aborts with exit 2.
+- **`-sp` not found**: the redundant `retrieve failed: Profile not found in
+  org or not returned by readMetadata()` detail is dropped in favour of a
+  single clear `source Profile '<X>' not found in org '<ORG>'.` message.
+
 ## [2.24.1] - 2026-11-27
 
 ### Fixed

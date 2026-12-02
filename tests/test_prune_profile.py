@@ -13,6 +13,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import prune_profile as pp  # noqa: E402
 from prune_profile.cli import (_check_for_update, _clamp_batch_size,
+                              _connecting_user_license, _empty_profile_xml,
                               _load_align_state, _repair_mangled_argv,
                               _reconfigure_output_encoding,
                               _resume_alignment, _validate_profile_dry_run)  # noqa: E402
@@ -3842,6 +3843,79 @@ class TestOnniscent(unittest.TestCase):
         self.assertIn('NORMALIZED (read-only fields rewritten to editable=false): 4', s)
         self.assertIn('ALREADY ON: 7', s)
         self.assertIn('SYNTHESIZED DEFAULTS: 1', s)
+
+
+class TestSfErrors(unittest.TestCase):
+    """sf JSON error envelopes are flattened into clear messages, and a
+    missing/unauthenticated org is reported as such (not as a generic
+    'no username')."""
+
+    NAMED_ORG = {
+        'name': 'NamedOrgNotFoundError',
+        'message': ('Parsing --target-org \n\tNo authorization information '
+                    'found for ghostorg.\nSee more help with --help'),
+        'exitCode': 2,
+        'actions': ['It looks like you mistyped the username or alias. '
+                    'Did you mean "ghostorg2"?'],
+        'status': 2,
+    }
+
+    def test_sf_error_flattens_named_org_not_found(self):
+        from prune_profile.sfcli import sf_error
+        msg = sf_error(self.NAMED_ORG, None)
+        self.assertIn('NamedOrgNotFoundError', msg)
+        self.assertIn('No authorization information found for ghostorg', msg)
+        self.assertIn('Did you mean "ghostorg2"?', msg)
+        self.assertNotIn('Parsing --target-org', msg)
+        self.assertNotIn('See more help', msg)
+
+    def test_sf_error_prefers_transport_error(self):
+        from prune_profile.sfcli import sf_error
+        self.assertEqual(sf_error(None, 'boom'), 'boom')
+
+    def test_org_username_reports_missing_org(self):
+        from prune_profile.sfcli import org_username
+        with mock.patch('prune_profile.sfcli._run_sf',
+                        return_value=(self.NAMED_ORG, None)):
+            username, err = org_username('sf', 'ghostorg')
+        self.assertIsNone(username)
+        self.assertIn("org 'ghostorg' not found or not authenticated", err)
+        self.assertIn('Did you mean "ghostorg2"?', err)
+
+    def test_org_api_version_reports_missing_org(self):
+        from prune_profile.sfcli import org_api_version
+        with mock.patch('prune_profile.sfcli._run_sf',
+                        return_value=(self.NAMED_ORG, None)):
+            version, err = org_api_version('sf', 'ghostorg')
+        self.assertIsNone(version)
+        self.assertIn('not found or not authenticated', err)
+
+    def test_org_username_generic_no_username(self):
+        from prune_profile.sfcli import org_username
+        res = {'status': 0, 'result': {}}
+        with mock.patch('prune_profile.sfcli._run_sf', return_value=(res, None)):
+            username, err = org_username('sf', 'okalias')
+        self.assertIsNone(username)
+        self.assertIn('no username', err)
+
+    def test_empty_profile_xml_has_license(self):
+        xml = _empty_profile_xml('NuovoProfilo', 'Salesforce')
+        root = pp.etree.fromstring(xml)
+        tags = [c.tag.split('}')[1] for c in root]
+        self.assertEqual(tags, ['userLicense'])
+        self.assertEqual(root[0].text, 'Salesforce')
+
+    def test_connecting_user_license(self):
+        with mock.patch(
+                'prune_profile.cli.soql_query',
+                return_value=([{'Profile': {'UserLicense': {'Name': 'Salesforce'}}}], None)):
+            self.assertEqual(_connecting_user_license('sf', 'org', 'u@x.com'),
+                             'Salesforce')
+        with mock.patch('prune_profile.cli.soql_query', return_value=([], None)):
+            self.assertIsNone(_connecting_user_license('sf', 'org', 'u@x.com'))
+        with mock.patch('prune_profile.cli.soql_query',
+                        side_effect=RuntimeError('no net')):
+            self.assertIsNone(_connecting_user_license('sf', 'org', 'u@x.com'))
 
 
 if __name__ == '__main__':

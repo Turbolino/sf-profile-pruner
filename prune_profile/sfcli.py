@@ -209,6 +209,49 @@ def _is_lock_error(res, err):
     return any(h in low for h in _LOCK_HINTS)
 
 
+def _sf_failed(res):
+    """True when `res` is an sf JSON error envelope (a non-zero ``status``)."""
+    if isinstance(res, dict):
+        status = res.get('status')
+        if status is not None and status != 0:
+            return True
+    return False
+
+
+def sf_error(res, err):
+    """Turn an sf error envelope (or a transport error) into one short,
+    human-readable message.
+
+    The Salesforce CLI prints its failures as JSON on stdout (``name``,
+    ``message``, ``actions``, ``status``); those fields carry the real problem
+    (e.g. ``NamedOrgNotFoundError`` + ``No authorization information found for
+    <org>`` + the ``Did you mean ...?`` hint) and are flattened here so callers
+    never surface a raw JSON blob or a generic ``no username``.
+    """
+    if err:
+        return str(err)
+    if isinstance(res, dict):
+        name = str(res.get('name') or res.get('code') or '').strip()
+        message = str(res.get('message') or '').strip()
+        lines = [ln.strip() for ln in message.splitlines() if ln.strip()]
+        noise = ('parsing --target-org', 'see more help with --help')
+        kept = [ln for ln in lines if ln.lower() not in noise]
+        hints = []
+        actions = res.get('actions')
+        if isinstance(actions, list):
+            for a in actions:
+                a = str(a).strip()
+                if a and a.lower().startswith('it looks like'):
+                    hints.append(a)
+        parts = (kept[:2] + hints)[:3]
+        if name or parts:
+            label = ('sf %s' % name) if name else 'sf'
+            return '%s: %s' % (label, ' '.join(parts)) if parts else label
+    if isinstance(res, dict):
+        return json.dumps(res)[:400]
+    return str(res)[:400]
+
+
 def _run_sf_once(run_cmd, sf, what, env, cwd, control):
     """Single sf invocation: spawn, wait (interruptibly), parse JSON."""
     try:
@@ -275,7 +318,8 @@ def list_metadata(sf, org, metadata_type, cwd=None, control=None):
         return None, err
     result = res.get('result')
     if not isinstance(result, list):
-        return None, 'unexpected list metadata result: %s' % json.dumps(res)[:200]
+        return None, ('could not list metadata of type %s: %s'
+                      % (metadata_type, sf_error(res, err)))
     names = []
     for item in result:
         if isinstance(item, dict) and item.get('fullName'):
@@ -441,7 +485,11 @@ def org_api_version(sf, org, cwd=None, control=None):
     result = res.get('result', {})
     v = result.get('apiVersion')
     if not v:
-        return None, 'org display returned no apiVersion'
+        if _sf_failed(res):
+            return None, ('org %r not found or not authenticated in the '
+                          'Salesforce CLI config: %s'
+                          % (org, sf_error(res, err)))
+        return None, 'org display returned no apiVersion for %r' % org
     return str(v), None
 
 
@@ -454,7 +502,11 @@ def org_username(sf, org, cwd=None, control=None):
         return None, err
     u = (res.get('result') or {}).get('username')
     if not u:
-        return None, 'org display returned no username'
+        if _sf_failed(res):
+            return None, ('org %r not found or not authenticated in the '
+                          'Salesforce CLI config: %s'
+                          % (org, sf_error(res, err)))
+        return None, 'org display returned no username for %r' % org
     return str(u), None
 
 
@@ -479,7 +531,7 @@ def start_deploy(sf, manifest_path, org, dry_run=False, cwd=None, control=None):
         result = res.get('result', {})
         job_id = result.get('id') or result.get('jobId')
         if not job_id:
-            return None, 'deploy start returned no job id: %s' % json.dumps(res)[:400]
+            return None, 'deploy start failed: %s' % sf_error(res, err)
         return job_id, None
     finally:
         _deploy_mutex.release()

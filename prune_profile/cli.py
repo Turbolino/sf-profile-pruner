@@ -495,6 +495,37 @@ def _empty_metadata_xml(mdtype, name=''):
     return tostring_xml(root)
 
 
+def _empty_profile_xml(name, user_license):
+    """Minimal Profile XML for a destination profile that does not exist:
+    only the ``userLicense`` element (the onniscent grant fills everything
+    else). Without a license the final dry-run would reject the package before
+    any entry-level validation."""
+    root = etree.Element(M + 'Profile', nsmap={None: NS})
+    lic = etree.SubElement(root, M + 'userLicense')
+    lic.text = user_license
+    return tostring_xml(root)
+
+
+def _connecting_user_license(sf, org, username):
+    """Name of the UserLicense of the connecting user's profile in `org`,
+    or None when it cannot be read. Used as the license for a Profile that
+    ``--onniscent`` creates from scratch. STANDARD SOQL (the Tooling API does
+    not support the Profile relation on User)."""
+    try:
+        records, _qerr = soql_query(
+            sf, org,
+            "SELECT Profile.UserLicense.Name FROM User WHERE Username = '%s' LIMIT 1"
+            % username.replace("'", "\\'"))
+    except Exception:
+        return None
+    if not records:
+        return None
+    lic = (records[0].get('Profile') or {}).get('UserLicense')
+    if isinstance(lic, dict):
+        lic = lic.get('Name')
+    return str(lic) if lic else None
+
+
 def _validate_ps_api_name(name):
     """Validate a user-supplied PermissionSet API name (no file extension).
 
@@ -1685,13 +1716,33 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     profiles, rerr = retrieve_profiles(username, [dest_profile_name],
                                        clean=False, mdtype='Profile')
     if not profiles:
-        print('ERROR: Profile %r not found in org %s: %s'
-              % (dest_profile_name, dest_org, rerr or 'no profile returned'))
-        sys.exit(2)
+        if rerr and 'not found' in str(rerr).lower():
+            # The destination profile does not exist: --onniscent CREATES it
+            # from scratch (no blocking check; the deploy creates it). Its
+            # userLicense comes from the connecting user's profile, with a
+            # 'Salesforce' fallback when that cannot be read.
+            license_name = (_connecting_user_license(sf, dest_org, username)
+                            or 'Salesforce')
+            _warn_destination_missing(
+                logger, args.quiet, 'Profile', dest_profile_name, dest_org,
+                'it will be created from scratch with full access '
+                '(userLicense %r)' % license_name)
+            logger.log('  - Profile %r is missing in %s: starting from an empty '
+                       'profile with userLicense %r.'
+                       % (dest_profile_name, dest_org, license_name))
+            xml = _empty_profile_xml(dest_profile_name, license_name)
+            created_from_scratch = True
+        else:
+            print('ERROR: could not retrieve Profile %r from org %s: %s'
+                  % (dest_profile_name, dest_org, rerr or 'no profile returned'))
+            sys.exit(2)
+    else:
+        xml = profiles[0][1]
+        created_from_scratch = False
     original_copy = os.path.join(out_dir, 'ORIGINAL_%s'
                                  % meta_filename('Profile', dest_profile_name))
     with open(original_copy, 'wb') as _f:
-        _f.write(profiles[0][1])
+        _f.write(xml)
 
     # 1. flip ON every existing permission entry (--ignore excluded).
     xml, flipped, already_on = flip_profile_on(original_copy, ignore=ignore)
@@ -1748,7 +1799,7 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     wic_path = write_onniscent_wic(
         os.path.join(merge_dir, 'what-is-changed.txt'),
         flipped, granted, dropped, normalized, already_on, synthesized,
-        dest_org)
+        dest_org, created_from_scratch=created_from_scratch)
     logger.log('  OK: what-is-changed written: %s' % _rel(out_dir, wic_path))
 
     # 7. optional deploy (only on explicit request, Y/N unless --sure).
@@ -2116,8 +2167,13 @@ def _main():
               (src_mdtype, src_name, args.src_org, 'full' if args.full_profile else 'clean'))
         profiles, rerr = retrieve_profiles(username, [src_name], clean=clean, mdtype=src_mdtype)
         if not profiles:
-            print('ERROR: source %s %r not found in org %s: %s'
-                  % (src_mdtype, src_name, args.src_org, rerr or 'no profile returned'))
+            if rerr and 'not found' in str(rerr).lower():
+                print('ERROR: source %s %r not found in org %s.'
+                      % (src_mdtype, src_name, args.src_org))
+            else:
+                print('ERROR: could not retrieve source %s %r from org %s: %s'
+                      % (src_mdtype, src_name, args.src_org,
+                         rerr or 'no profile returned'))
             sys.exit(2)
         full_name, xml = profiles[0]
         out_path = os.path.join(out_dir, meta_filename(src_mdtype, full_name))
@@ -2212,6 +2268,15 @@ def _main():
     # Administrator, because prune/diff/align results can depend on the current
     # profile's permissions. Runs for every invocation mode (via 1 / via 2 / align
     # / diff / prune); never blocks or fails the run.
+    # Fail fast on an unresolvable destination org: a wrong alias/username must
+    # abort here with a clear message, not minutes later as an opaque deploy
+    # error after the whole pipeline has already run.
+    username, uerr = org_username(sf, dest_org)
+    if not username:
+        print('ERROR: could not resolve the destination org %r: %s'
+              % (dest_org, uerr))
+        sys.exit(2)
+
     _warn_if_not_admin(sf, dest_org, logger)
     if src_org and src_org != dest_org:
         _warn_if_not_admin(sf, src_org, logger)
@@ -2260,8 +2325,13 @@ def _main():
         profiles, rerr = retrieve_profiles(username, [src_profile_name], clean=clean,
                                            mdtype=src_mdtype)
         if not profiles:
-            print('ERROR: source %s %r not found in org %s: %s'
-                  % (src_mdtype, src_profile_name, src_org, rerr or 'no profile returned'))
+            if rerr and 'not found' in str(rerr).lower():
+                print('ERROR: source %s %r not found in org %s.'
+                      % (src_mdtype, src_profile_name, src_org))
+            else:
+                print('ERROR: could not retrieve source %s %r from org %s: %s'
+                      % (src_mdtype, src_profile_name, src_org,
+                         rerr or 'no profile returned'))
             sys.exit(2)
         full_name, xml = profiles[0]
         with open(original_copy, 'wb') as _f:
