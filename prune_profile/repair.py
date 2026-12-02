@@ -25,7 +25,8 @@ from lxml import etree
 
 from .constants import BLOCK_MAP, M, MIN_API, version_ge
 from .merge import MERGE_TABLE, _element_ignored
-from .sfcli import describe_object, list_metadata, soql_query, tooling_query
+from .sfcli import (_run_sf, describe_object, list_metadata, soql_query,
+                    tooling_query)
 from .xmlio import resolve_error, tostring_xml
 
 # ---------------------------------------------------------------------------
@@ -180,21 +181,18 @@ def flip_profile_on(profile_path, ignore=None):
 
 
 def _sobject_list(sf, org):
-    """Every sObject name via ``sf sobject list``. Returns (list_or_None, err)."""
-    import json as _json
-    import subprocess
+    """Every sObject name via ``sf sobject list``. Returns (list_or_None, err).
+
+    Runs through the shared ``_run_sf`` machinery (compatible Node on PATH +
+    shim bypass + transient retries) like every other sf call: a raw
+    ``subprocess.run`` here used the ambient ``node``, and a pre-18.11 Node
+    crashed the CLI with a ``node:fs/promises constants`` SyntaxError.
+    """
     cmd = [sf, 'sobject', 'list', '--target-org', org, '--json']
-    try:
-        proc = subprocess.run(cmd, capture_output=True, timeout=300)
-    except (OSError, subprocess.TimeoutExpired) as e:
-        return None, str(e)
-    if proc.returncode != 0:
-        return None, (proc.stderr or proc.stdout or b'').decode('utf-8', 'replace')[:300]
-    try:
-        payload = _json.loads(proc.stdout or b'{}')
-    except Exception as e:
-        return None, 'unparseable sobject list output: %s' % e
-    result = payload.get('result')
+    res, err = _run_sf(cmd, sf, 'sobject list')
+    if err:
+        return None, err
+    result = res.get('result')
     if isinstance(result, list):
         return [str(x) for x in result if x], None
     if isinstance(result, dict):
@@ -242,7 +240,14 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8):
     """Enumerate the org into a ``{section: [member, ...]}`` grant universe
     for a Profile. Read-only and best-effort per section: a failing oracle
     only skips its own section (logged), it never fails the run. Members are
-    sorted for a deterministic output."""
+    sorted for a deterministic output.
+
+    The ONE exception is the object enumeration (``sf sobject list``): without
+    it every objectPermissions / fieldPermissions / custom-setting / custom-
+    metadata-type grant would be silently missing, so the "full access"
+    deliverable would be materially incomplete. That failure raises a
+    ``RuntimeError`` instead of degrading silently.
+    """
 
     def _log(msg):
         if logger:
@@ -306,7 +311,13 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8):
     # ---------- objects / custom settings / custom metadata types ----------
     objs, err = _sobject_list(sf, org)
     if objs is None:
-        _log('object enumeration skipped: %s' % (err or 'unknown error'))
+        # Fatal on purpose: without the object enumeration the deliverable
+        # would claim full access while missing every object/field/custom-
+        # setting/custom-metadata-type permission.
+        raise RuntimeError(
+            'could not enumerate the org objects (sf sobject list): %s. '
+            'The --onniscent run is aborted because the full-access profile '
+            'would be incomplete without it.' % (err or 'unknown error'))
     else:
         objects, custom_settings, mdts = set(), set(), set()
         classified, err = _classify_objects(sf, org, objs, io_threads)

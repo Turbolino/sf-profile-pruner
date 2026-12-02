@@ -232,10 +232,29 @@ def sf_error(res, err):
         return str(err)
     if isinstance(res, dict):
         name = str(res.get('name') or res.get('code') or '').strip()
+        # The envelope often spells the code as 'sf:INVALID_TYPE': strip the
+        # tool prefix so the label does not read 'sf sf:INVALID_TYPE'.
+        for prefix in ('sfdx:', 'sf:'):
+            if name.lower().startswith(prefix):
+                name = name[len(prefix):]
+                break
         message = str(res.get('message') or '').strip()
         lines = [ln.strip() for ln in message.splitlines() if ln.strip()]
         noise = ('parsing --target-org', 'see more help with --help')
         kept = [ln for ln in lines if ln.lower() not in noise]
+        # Strip the repeated error-name prefix from message lines (e.g. the
+        # leading 'INVALID_TYPE: Unknown type:X' when name is 'INVALID_TYPE').
+        if name:
+            prefix = name.lower() + ':'
+            stripped = []
+            for ln in kept:
+                if ln.lower().startswith(prefix):
+                    rest = ln[len(prefix):].strip()
+                    if rest:
+                        stripped.append(rest)
+                else:
+                    stripped.append(ln)
+            kept = stripped
         hints = []
         actions = res.get('actions')
         if isinstance(actions, list):

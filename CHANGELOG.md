@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.3] - 2026-12-02
+
+### Fixed
+
+- **`--onniscent` object enumeration now uses the protected sf invocation**:
+  `sf sobject list` ran through a raw ``subprocess.run`` without the
+  compatible-Node PATH prepend and shim bypass that every other sf call uses,
+  so on machines whose ambient ``node`` is older than 18.11 it crashed with a
+  ``node:fs/promises constants`` SyntaxError. It now goes through the shared
+  machinery (compatible Node + ``run.js`` bypass + transient retries).
+- **Object-enumeration failure now ABORTS the `--onniscent` run** (exit 2
+  with a clear message) instead of silently producing a "full access" profile
+  missing every objectPermissions / fieldPermissions / custom-setting /
+  custom-metadata-type grant.
+- **Error-message polish**: envelope names like ``sf:INVALID_TYPE`` no longer
+  render as ``sf sf:INVALID_TYPE``, and list-metadata error lines no longer
+  repeat the error name twice.
+
 ## [2.24.2] - 2026-12-02
 
 ### Fixed

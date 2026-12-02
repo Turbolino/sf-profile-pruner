@@ -1756,8 +1756,12 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
                % (sum(flipped.values()), already_on))
 
     # 2. grant every org element missing from the profile.
-    universe = build_universe(sf, dest_org, args.api_version, logger=logger,
-                              io_threads=args.io_threads_number)
+    try:
+        universe = build_universe(sf, dest_org, args.api_version, logger=logger,
+                                  io_threads=args.io_threads_number)
+    except RuntimeError as e:
+        print('ERROR: %s' % e)
+        sys.exit(2)
     xml, granted, synthesized = grant_missing(flipped_path, universe,
                                               ignore=ignore)
     full_path = os.path.join(work_dir, 'onniscent-full-%s'

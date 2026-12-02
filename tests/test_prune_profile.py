@@ -18,6 +18,7 @@ from prune_profile.cli import (_check_for_update, _clamp_batch_size,
                               _reconfigure_output_encoding,
                               _resume_alignment, _validate_profile_dry_run)  # noqa: E402
 from prune_profile.retrieve import profile_json_to_xml  # noqa: E402
+from prune_profile.repair import _sobject_list, build_universe  # noqa: E402
 
 SYNTH = ('<?xml version="1.0" encoding="UTF-8"?>\n'
          '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
@@ -3916,6 +3917,47 @@ class TestSfErrors(unittest.TestCase):
         with mock.patch('prune_profile.cli.soql_query',
                         side_effect=RuntimeError('no net')):
             self.assertIsNone(_connecting_user_license('sf', 'org', 'u@x.com'))
+    def test_sf_error_strips_tool_prefix_and_repeat(self):
+        from prune_profile.sfcli import sf_error
+        inv = {'name': 'sf:INVALID_TYPE',
+               'message': 'INVALID_TYPE: Unknown type:GenComputingSummaryDefinition',
+               'status': 2}
+        msg = sf_error(inv, None)
+        self.assertIn('sf INVALID_TYPE', msg)
+        self.assertIn('Unknown type:GenComputingSummaryDefinition', msg)
+        self.assertNotIn('sf sf:', msg)
+        self.assertNotIn('INVALID_TYPE: INVALID_TYPE', msg)
+
+    def test_sobject_list_parses_protected_run(self):
+        res = {'status': 0,
+               'result': {'standard': ['Account', 'Contact'],
+                          'custom': ['SampleObj__c']}}
+        with mock.patch('prune_profile.repair._run_sf',
+                        return_value=(res, None)):
+            names, err = _sobject_list('sf', 'devorg')
+        self.assertIsNone(err)
+        self.assertEqual(names, ['Account', 'Contact', 'SampleObj__c'])
+
+    def test_sobject_list_passes_error_through(self):
+        with mock.patch('prune_profile.repair._run_sf',
+                        return_value=(None, 'boom')):
+            names, err = _sobject_list('sf', 'devorg')
+        self.assertIsNone(names)
+        self.assertEqual(err, 'boom')
+
+    def test_build_universe_aborts_when_objects_missing(self):
+        with mock.patch('prune_profile.repair.list_metadata',
+                        return_value=(None, 'skip')), \
+                mock.patch('prune_profile.repair.tooling_query',
+                           return_value=(None, 'x')), \
+                mock.patch('prune_profile.repair.soql_query',
+                           return_value=(None, 'x')), \
+                mock.patch('prune_profile.repair._sobject_list',
+                           return_value=(None, 'sobject boom')):
+            with self.assertRaises(RuntimeError) as ctx:
+                build_universe('sf', 'devorg', '999.0', logger=None)
+        self.assertIn('sobject boom', str(ctx.exception))
+        self.assertIn('aborted', str(ctx.exception))
 
 
 if __name__ == '__main__':
