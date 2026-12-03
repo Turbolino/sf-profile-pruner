@@ -72,9 +72,10 @@ from .merge import (PROFILE_EXCLUSIVE_SECTIONS,
                     write_diff_xml, write_manual_ops,
                     write_prune_what_is_changed, write_what_is_changed)
 from .parallel import run_parallel
-from .repair import (build_universe, entry_removals_from_failures,
-                     flip_profile_on, grant_missing, strip_flagged_entries,
-                     write_onniscent_wic)
+from .repair import (ONNISCENT_MAX_HEAL_ROUNDS, apply_heal_actions,
+                     build_universe, entry_removals_from_failures,
+                     flip_profile_on, grant_missing, plan_heal,
+                     strip_flagged_entries, write_onniscent_wic)
 from .retrieve import retrieve_profiles
 from .sfcli import (deploy, describe_object, dry_run, field_data_types,
                     find_sf, list_metadata, org_api_version, org_username,
@@ -1596,38 +1597,80 @@ def _render_onniscent_gap(sections):
         '=' * 78,
         'missing permissions (to grant): %d' % missing,
         'partially granted (to turn ON):  %d' % partial,
+        'NOTE: computed BEFORE the deploy heal: it may overestimate (entries',
+        'the deploy would reject are still counted).',
         '',
     ])
 
 
-def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped):
-    """Dry-run the repaired profile and drop the entries the deploy rejects
-    (targeted per-entry removal, far cheaper than a full self-heal). Falls
-    back to the prune-stage self-heal when a failure is not entry-level.
-    ``dropped`` collects ``(section, member)`` for the report. Returns the
-    final validated path."""
-    current = path
-    cap = args.max_iter if args.max_iter > 0 else 5000
+class OnniscentHealError(Exception):
+    """The targeted heal did not converge; ``path`` is the partial profile."""
+
+    def __init__(self, message, path=None):
+        Exception.__init__(self, message)
+        self.path = path
+
+
+def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
+                    original_path=None, heal_info=None):
+    """Dry-run the repaired profile (whole file, never chunked) and fix what
+    the deploy rejects: non-existent entries are dropped, refused flips go
+    back to the original value, impossible object flags are lowered, missing
+    permission prerequisites are enabled. ``dropped`` collects the really
+    removed ``(section, member)`` (de-duplicated). Stops when a round changes
+    nothing or the failure set repeats, and raises ``OnniscentHealError``
+    instead of returning an unvalidated file. Returns the validated path."""
+    heal_info = heal_info if heal_info is not None else {}
+    heal_info.setdefault('restored', set())
+    heal_info.setdefault('lowered', 0)
+    restored = heal_info['restored']
+    blocked = set()
+    seen = set()
+    dropped_set = set(dropped)
+    cap = args.max_iter if args.max_iter > 0 else ONNISCENT_MAX_HEAL_ROUNDS
+    cap = min(cap, ONNISCENT_MAX_HEAL_ROUNDS)
+
+    def _fail(msg):
+        raise OnniscentHealError(msg, path)
+
     for _round in range(cap):
         validation, cf = _validate_profile_dry_run(
-            sf, org, current, profile_name, args.api_version,
+            sf, org, path, profile_name, args.api_version,
             args.poll_interval, args.job_timeout, logger, out_dir,
             mdtype='Profile')
         if validation == 'clean':
             logger.log('  OK: repaired profile dry-run clean')
-            return current
-        removals = entry_removals_from_failures(cf, sf, org, current)
-        if not removals:
-            break
-        n = strip_flagged_entries(current, removals)
-        shown = ', '.join(sorted({m for _s, _c, _m, m in removals})[:8])
-        logger.log('  WARNING: dry-run not clean; dropped %d entry(ies): %s'
-                   % (n, shown))
-        for section, _child, _mode, member in removals:
-            dropped.append((section, member))
-    logger.log('  WARNING: repaired profile needs a full self-heal...')
-    return _validate_and_heal_deliverable(
-        sf, args, current, profile_name, 'Profile', org, out_dir, logger)
+            return path
+        if not cf:
+            _fail('the dry-run failed without component errors (%s): cannot '
+                  'heal' % validation)
+        sig = frozenset(str((f or {}).get('problem', '')) for f in cf)
+        if sig in seen:
+            _fail('the dry-run reports the same failures as a previous '
+                  'round: no progress (%d failure(s))' % len(sig))
+        seen.add(sig)
+        plan = plan_heal(cf, sf, org, path, blocked)
+        if plan['parse_errors']:
+            _fail('the deploy could not parse the profile: %s'
+                  % plan['parse_errors'][0][:200])
+        stats = apply_heal_actions(path, original_path, plan, restored,
+                                   blocked)
+        for key in stats['removed']:
+            if key not in dropped_set:
+                dropped_set.add(key)
+                dropped.append(key)
+        heal_info['lowered'] += stats['lowered']
+        changed = (len(stats['removed']) + stats['restored']
+                   + stats['lowered'] + stats['enabled'] + stats['defaults'])
+        logger.log('  WARNING: dry-run not clean; removed %d, restored %d, '
+                   'lowered %d flag(s), enabled %d prerequisite(s)'
+                   % (len(stats['removed']), stats['restored'],
+                      stats['lowered'], stats['enabled']))
+        if not changed:
+            first = (plan['unmapped'] or [str(cf[0].get('problem', ''))])[0]
+            _fail('no progress: %d failure(s) cannot be fixed by the '
+                  'targeted heal (e.g. %s)' % (len(cf), first[:200]))
+    _fail('the heal did not converge within %d round(s)' % cap)
 
 
 def _onniscent_diff(sf, args, out_dir, full_path, profile_name, org, logger,
@@ -1745,7 +1788,22 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
         _f.write(xml)
 
     # 1. flip ON every existing permission entry (--ignore excluded).
-    xml, flipped, already_on = flip_profile_on(original_copy, ignore=ignore)
+    # A retrieved profile with <custom>false</custom> is a STANDARD profile.
+    standard_profile = False
+    if not created_from_scratch:
+        try:
+            _c = etree.fromstring(xml).find('{*}custom')
+            standard_profile = (_c is not None
+                                and (_c.text or '').strip().lower() == 'false')
+        except etree.XMLSyntaxError:
+            standard_profile = False
+    if standard_profile:
+        logger.log('  - standard profile detected: userPermissions will NOT '
+                   'be granted (only existing ones are flipped).')
+    info = {'object_caps': {}, 'skipped_restrictive': [],
+            'excluded_objects': [], 'incomplete': []}
+    xml, flipped, already_on = flip_profile_on(original_copy, ignore=ignore,
+                                               info=info)
     work_dir = os.path.join(out_dir, '.work')
     os.makedirs(work_dir, exist_ok=True)
     flipped_path = os.path.join(work_dir, 'onniscent-flipped-%s'
@@ -1758,18 +1816,28 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     # 2. grant every org element missing from the profile.
     try:
         universe = build_universe(sf, dest_org, args.api_version, logger=logger,
-                                  io_threads=args.io_threads_number)
+                                  io_threads=args.io_threads_number,
+                                  info=info)
     except RuntimeError as e:
         print('ERROR: %s' % e)
         sys.exit(2)
-    xml, granted, synthesized, defaults = grant_missing(flipped_path, universe,
-                                                        ignore=ignore)
+    xml, granted, synthesized, defaults = grant_missing(
+        flipped_path, universe, ignore=ignore,
+        object_caps=info.get('object_caps'),
+        standard_profile=standard_profile, info=info)
+    if info.get('skipped_restrictive'):
+        logger.log('  OK: %d restrictive permission(s) never turned ON: %s'
+                   % (len(info['skipped_restrictive']),
+                      ', '.join(info['skipped_restrictive'][:8])))
     full_path = os.path.join(work_dir, 'onniscent-full-%s'
                              % meta_filename('Profile', dest_profile_name))
     with open(full_path, 'wb') as _f:
         _f.write(xml)
     logger.log('  OK: %d element(s) granted (%d default record type(s) '
                'synthesized).' % (sum(granted.values()), synthesized))
+    if info['incomplete']:
+        logger.log('  WARNING: INCOMPLETE universe: %s'
+                   % '; '.join(info['incomplete']))
     if defaults.get('rt_defaults'):
         logger.log('  OK: %d default record type(s) set on objects whose '
                    'record types became visible with no default.'
@@ -1797,8 +1865,43 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
 
     # 5. targeted heal + final validation.
     dropped = []
-    final_path = _onniscent_heal(sf, args, full_path, dest_profile_name,
-                                 dest_org, out_dir, logger, dropped)
+    heal_info = {}
+    heal_error = None
+    try:
+        final_path = _onniscent_heal(sf, args, full_path, dest_profile_name,
+                                     dest_org, out_dir, logger, dropped,
+                                     original_path=original_copy,
+                                     heal_info=heal_info)
+    except OnniscentHealError as e:
+        heal_error = e
+        final_path = e.path or full_path
+
+    extra = {
+        'standard_profile': standard_profile,
+        'standard_skipped_grants': info.get('standard_skipped_grants', 0),
+        'skipped_restrictive': info.get('skipped_restrictive', []),
+        'restored': heal_info.get('restored', set()),
+        'lowered': heal_info.get('lowered', 0),
+        'excluded_objects': info.get('excluded_objects', []),
+        'incomplete': list(info.get('incomplete', [])),
+    }
+    if heal_error is not None:
+        extra['incomplete'].append('HEAL DID NOT CONVERGE: %s' % heal_error)
+        partial_dir = os.path.join(out_dir, '4-partial')
+        os.makedirs(partial_dir, exist_ok=True)
+        shutil.copyfile(final_path, os.path.join(
+            partial_dir, meta_filename('Profile', dest_profile_name)))
+        wic_path = write_onniscent_wic(
+            os.path.join(partial_dir, 'what-is-changed.txt'),
+            flipped, granted, dropped, normalized, already_on, synthesized,
+            dest_org, created_from_scratch=created_from_scratch,
+            rt_defaults=defaults.get('rt_defaults', 0),
+            default_app=defaults.get('default_app'), extra=extra)
+        logger.log('ERROR: %s' % heal_error)
+        logger.log('  partial report (NOT validated, do not deploy): %s'
+                   % _rel(out_dir, wic_path))
+        logger.log('RESULT:ABORTED')
+        sys.exit(1)
 
     # 6. finalize 4-merged/ + WIC.
     merge_dir = os.path.join(out_dir, '4-merged')
@@ -1812,7 +1915,7 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
         flipped, granted, dropped, normalized, already_on, synthesized,
         dest_org, created_from_scratch=created_from_scratch,
         rt_defaults=defaults.get('rt_defaults', 0),
-        default_app=defaults.get('default_app'))
+        default_app=defaults.get('default_app'), extra=extra)
     logger.log('  OK: what-is-changed written: %s' % _rel(out_dir, wic_path))
 
     # 7. optional deploy (only on explicit request, Y/N unless --sure).

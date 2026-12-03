@@ -5,6 +5,39 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.5] - 2026-12-04
+
+### Fixed
+
+- **`--onniscent` targeted heal is now robust**: no more fallback to the chunked
+  prune stage (it produced false cross-chunk dependency errors); the dry-run
+  always runs on the whole file and stops with a clear error and a partial
+  report (`4-partial/`, `RESULT:ABORTED`, exit 1) when a round changes nothing,
+  the failure set repeats or the round cap (200) is hit. Never reports SUCCESS
+  for an unvalidated file.
+- Existing entries rejected after the flip go back to their ORIGINAL value
+  instead of disappearing; the DROPPED list now only shows really removed
+  entries (de-duplicated).
+- Heal handles permission dependency errors (enable the prerequisite or lower
+  the dependent), impossible objectPermissions flags (lowered), the
+  "only default app" error and parse errors.
+- Restrictive/forcing permissions (`ForceTwoFactor`, `TwoFactorApi`,
+  `Hide*`, `Force*`, `Disable*`, `Bypass*`, `Enforce*`) are never turned ON or
+  granted (reported as `SKIPPED (restrictive)`).
+- Standard profiles (`<custom>false</custom>`): userPermissions are not granted.
+- Objects the deploy rejects (Knowledge view/vote stats, data category
+  selections, CaseTeam*) are excluded using name plus describe signals.
+- Describe is now the primary field source (FieldDefinition is a cross-check);
+  failures are counted and logged, over 20% aborts (exit 2), fewer are listed as
+  `INCOMPLETE` in the WIC. `_parallel_map` no longer swallows errors silently and
+  the permission label map no longer caches an empty result.
+- `--onniscent --diff` states that the GAP is computed before the heal.
+
+### Changed
+
+- Object describes use REST composite batches (25 per call, `sf api request
+  rest`) with automatic fallback to the single `sf sobject describe`.
+
 ## [2.24.4] - 2026-12-03
 
 ### Fixed

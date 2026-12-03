@@ -3947,6 +3947,194 @@ class TestOnniscent(unittest.TestCase):
         self.assertIn('ALREADY ON: 7', s)
         self.assertIn('SYNTHESIZED DEFAULTS: 1', s)
 
+    def test_wic_extra_sections(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = pp.write_onniscent_wic(
+                os.path.join(d, 'w.txt'), {}, {}, [], 0, 0, 0, 'devorg',
+                extra={'standard_profile': True, 'skipped_restrictive': ['PermA'],
+                       'excluded_objects': ['ObjX'], 'incomplete': ['note one']})
+            s = read_text(path)
+        for frag in ('STANDARD PROFILE', 'SKIPPED (restrictive): 1',
+                     'EXCLUDED OBJECTS', 'INCOMPLETE:', 'note one'):
+            self.assertIn(frag, s)
+
+    def test_flip_skips_restrictive_and_uncarriable_flags(self):
+        from prune_profile import repair as rp
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(
+                '<userPermissions><enabled>false</enabled><name>ForceTwoFactor</name></userPermissions>\n'
+                '<userPermissions><enabled>false</enabled><name>PlainPerm</name></userPermissions>\n'
+                '<objectPermissions><object>ObjA</object><allowCreate>false</allowCreate>'
+                '<allowRead>false</allowRead></objectPermissions>'))
+            info = {}
+            xml, _f, _a = rp.flip_profile_on(
+                p, info=info, object_caps={'ObjA': {
+                    'allowRead': True, 'allowCreate': False}})
+        r = pp.etree.fromstring(xml)
+        perms = {e.findtext('{%s}name' % self.NS): e.findtext('{%s}enabled' % self.NS)
+                 for e in r if e.tag == '{%s}userPermissions' % self.NS}
+        self.assertEqual(perms, {'ForceTwoFactor': 'false', 'PlainPerm': 'true'})
+        self.assertIn('ForceTwoFactor', info['skipped_restrictive'])
+        obj = [e for e in r if e.tag == '{%s}objectPermissions' % self.NS][0]
+        self.assertEqual(obj.findtext('{%s}allowRead' % self.NS), 'true')
+        self.assertEqual(obj.findtext('{%s}allowCreate' % self.NS), 'false')
+
+    def test_grant_skips_restrictive_and_standard_user_permissions(self):
+        universe = {'userPermissions': ['ForceTwoFactor', 'PlainPerm'],
+                    'classAccesses': ['K_cls']}
+        for standard, expect in ((False, {'PlainPerm'}), (True, set())):
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, 'p.xml')
+                write_text(p, self._profile('<custom>%s</custom>'
+                                            % ('false' if standard else 'true')))
+                info = {}
+                xml, granted, _s, _d = pp.grant_missing(
+                    p, universe, standard_profile=standard, info=info)
+            r = pp.etree.fromstring(xml)
+            names = {e.findtext('{%s}name' % self.NS) for e in r
+                     if e.tag == '{%s}userPermissions' % self.NS}
+            self.assertEqual(names, expect)
+            self.assertIn('ForceTwoFactor', info['skipped_restrictive'])
+            self.assertEqual(granted.get('classAccesses'), 1)
+
+    def test_plan_heal_classifies_failures(self):
+        from prune_profile import repair as rp
+        cf = [{'problem': "You can't remove the only default app from the profile"},
+              {'problem': 'Parse error in file'}]
+        plan = rp.plan_heal(cf)
+        self.assertTrue(plan['fix_default_app'])
+        self.assertTrue(plan['parse_errors'])
+        plan = rp.plan_heal([{'problem': 'Unknown user permission: GoneThing'}])
+        self.assertEqual(plan['hard'],
+                         {('userPermissions', 'name', 'exact', 'GoneThing')})
+
+    def test_apply_heal_restores_original_then_drops(self):
+        from prune_profile import repair as rp
+        orig = self._profile(
+            '<userPermissions><enabled>false</enabled><name>LockedPerm</name></userPermissions>')
+        cur = self._profile(
+            '<userPermissions><enabled>true</enabled><name>LockedPerm</name></userPermissions>\n'
+            '<userPermissions><enabled>true</enabled><name>NewPerm</name></userPermissions>')
+        plan = {'hard': set(), 'lower': set(), 'enable': set(),
+                'fix_default_app': False,
+                'soft': {('userPermissions', 'name', 'exact', 'LockedPerm'),
+                         ('userPermissions', 'name', 'exact', 'NewPerm')}}
+        with tempfile.TemporaryDirectory() as d:
+            po, pc = os.path.join(d, 'o.xml'), os.path.join(d, 'c.xml')
+            write_text(po, orig)
+            write_text(pc, cur)
+            restored, blocked = set(), set()
+            st = rp.apply_heal_actions(pc, po, plan, restored, blocked)
+            self.assertEqual(st['restored'], 1)
+            self.assertEqual(st['removed'], [('userPermissions', 'NewPerm')])
+            r = pp.etree.parse(pc).getroot()
+            self.assertEqual(r[0].findtext('{%s}enabled' % self.NS), 'false')
+            # rejected again after the restore: now dropped
+            st = rp.apply_heal_actions(pc, po, plan, restored, blocked)
+            self.assertEqual(st['removed'], [('userPermissions', 'LockedPerm')])
+            self.assertIn('LockedPerm', blocked)
+
+    def test_apply_heal_lowers_flag_and_enables_prerequisite(self):
+        from prune_profile import repair as rp
+        cur = self._profile(
+            '<objectPermissions><object>ObjA</object><allowRead>true</allowRead>'
+            '<viewAllRecords>true</viewAllRecords></objectPermissions>')
+        plan = {'hard': set(), 'soft': set(), 'fix_default_app': False,
+                'lower': {('objectPermissions', 'ObjA', 'viewAllRecords')},
+                'enable': {'PrereqPerm'}}
+        with tempfile.TemporaryDirectory() as d:
+            pc = os.path.join(d, 'c.xml')
+            write_text(pc, cur)
+            st = rp.apply_heal_actions(pc, None, plan, set(), set())
+            r = pp.etree.parse(pc).getroot()
+        self.assertEqual((st['lowered'], st['enabled']), (1, 1))
+        self.assertEqual(r[0].findtext('{%s}viewAllRecords' % self.NS), 'false')
+        self.assertEqual(r[1].findtext('{%s}name' % self.NS), 'PrereqPerm')
+
+    def test_label_map_does_not_cache_empty_result(self):
+        from prune_profile import repair as rp
+        rp._PERM_LABEL_CACHE.clear()
+        calls = []
+
+        def fake(sf, org, name):
+            calls.append(name)
+            if len(calls) == 1:
+                return None, 'boom'
+            return {'fields': [{'name': 'PermissionsThing', 'label': 'Do Thing'}]}, None
+        orig = rp.describe_object
+        rp.describe_object = fake
+        try:
+            self.assertEqual(rp._user_permission_label_map('sf', 'o'), {})
+            self.assertEqual(rp._user_permission_label_map('sf', 'o'),
+                             {'Do Thing': 'Thing'})
+        finally:
+            rp.describe_object = orig
+            rp._PERM_LABEL_CACHE.clear()
+
+    def test_parallel_map_reports_errors(self):
+        from prune_profile import repair as rp
+        seen = []
+
+        def boom():
+            raise ValueError('x')
+        res = rp._parallel_map([lambda: 1, boom], 2,
+                               on_error=lambda i, e: seen.append(i))
+        self.assertEqual(res[0], 1)
+        self.assertIsNone(res[1])
+        self.assertEqual(seen, [1])
+
+    def test_describe_many_batch_equals_single_and_falls_back(self):
+        from prune_profile import repair as rp
+        names = ['ObjA', 'ObjB', 'ObjC']
+
+        def desc(n):
+            return {'name': n, 'fields': [{'name': 'F1', 'permissionable': True}]}
+        orig_run, orig_desc = rp._run_sf, rp.describe_object
+        rp.describe_object = lambda sf, org, n: (desc(n), None)
+        try:
+            single = {n: desc(n) for n in names}
+            rp._run_sf = lambda cmd, sf, label: (
+                {'results': [{'statusCode': 200, 'result': desc(n)}
+                             for n in names]}, None)
+            batch, st = rp._describe_many('sf', 'o', '60.0', names, 2)
+            self.assertEqual(batch, single)
+            self.assertEqual(st['singles'], 0)
+            # one failed subrequest -> single fallback only for it
+            rp._run_sf = lambda cmd, sf, label: (
+                {'results': [{'statusCode': 200, 'result': desc('ObjA')},
+                             {'statusCode': 404, 'result': []},
+                             {'statusCode': 200, 'result': desc('ObjC')}]}, None)
+            batch, st = rp._describe_many('sf', 'o', '60.0', names, 2)
+            self.assertEqual(batch, single)
+            self.assertEqual(st['singles'], 1)
+            # whole batch call fails -> all singles
+            rp._run_sf = lambda cmd, sf, label: (None, 'unsupported')
+            batch, st = rp._describe_many('sf', 'o', '60.0', names, 2)
+            self.assertEqual(batch, single)
+            self.assertEqual(st['batches_failed'], 1)
+        finally:
+            rp._run_sf, rp.describe_object = orig_run, orig_desc
+
+    def test_object_excluded_needs_two_signals(self):
+        from prune_profile import repair as rp
+        ro = {'createable': False, 'updateable': False, 'deletable': False}
+        self.assertTrue(rp._object_excluded('Thing__ViewStat', ro))
+        self.assertTrue(rp._object_excluded('Thing__VoteStat', None))
+        self.assertFalse(rp._object_excluded(
+            'Thing__ViewStat', {'createable': True}))
+        self.assertFalse(rp._object_excluded('ObjA', ro))
+
+    def test_object_caps_lower_flags(self):
+        from prune_profile import repair as rp
+        caps = rp.object_caps_from_describe(
+            {'queryable': True, 'createable': False, 'updateable': True,
+             'deletable': False}, 'ControlledByParent')
+        flags = rp.object_flags(caps)
+        self.assertEqual(flags['allowCreate'], 'false')
+        self.assertEqual(flags['viewAllRecords'], 'false')
+        self.assertEqual(flags['allowEdit'], 'true')
+
 
 class TestSfErrors(unittest.TestCase):
     """sf JSON error envelopes are flattened into clear messages, and a
