@@ -137,6 +137,9 @@ _MAX_DESCRIBE_FAIL_RATIO = 0.20
 
 # Composite batch size for the describe fan-out (API limit: 25 subrequests).
 _DESCRIBE_BATCH = 25
+# default application preference for a profile that has none (standard first)
+_PREFERRED_DEFAULT_APPS = ('standard__LightningSales',
+                           'standard__LightningService', 'standard__Sales')
 
 
 def is_restrictive_permission(name):
@@ -174,6 +177,43 @@ _DEFAULT_APP_RE = re.compile(r'remove the only default app', re.I)
 _PARSE_ERROR_RE = re.compile(
     r'error parsing file|parse error|premature end|not well-formed|'
     r'unexpected element|content is not allowed in prolog', re.I)
+
+# "Element {ns}agent invalid at this location in type ProfileAgentAccess" and
+# "'V' is not a valid value for the enum 'Zzz'": the deploy rejects the shape
+# of a whole section. The heal reverts that section to its original state.
+_INVALID_ELEMENT_RE = re.compile(
+    r"Element\s+\{[^}]*\}(\w+)\s+invalid at this location in type\s+(\w+)")
+_INVALID_ENUM_RE = re.compile(
+    r"'([^']*)'\s+is not a valid value for the enum\s+'(\w+)'")
+
+# top-level Profile elements outside the merge table
+_PROFILE_SINGLETONS = ('loginHours', 'loginIpRanges', 'layoutAssignments',
+                       'profileActionOverrides')
+
+# Metadata API type (as named in the parse error) -> Profile section.
+_PARSE_TYPE_SECTION = {
+    'ProfileApplicationVisibility': 'applicationVisibilities',
+    'ProfileApexClassAccess': 'classAccesses',
+    'ProfileApexPageAccess': 'pageAccesses',
+    'ProfileFlowAccess': 'flowAccesses',
+    'ProfileObjectPermissions': 'objectPermissions',
+    'ProfileFieldLevelSecurity': 'fieldPermissions',
+    'ProfileRecordTypeVisibility': 'recordTypeVisibilities',
+    'ProfileTabVisibility': 'tabVisibilities',
+    'ProfileCustomPermissions': 'customPermissions',
+    'ProfileCustomMetadataTypeAccess': 'customMetadataTypeAccesses',
+    'ProfileCustomSettingAccess': 'customSettingAccesses',
+    'ProfileExternalDataSourceAccess': 'externalDataSourceAccesses',
+    'ProfileServicePresenceStatusAccess': 'servicePresenceStatusAccesses',
+    'ProfileCategoryGroupVisibility': 'categoryGroupVisibilities',
+    'ProfileUserPermission': 'userPermissions',
+    'ProfileAgentAccess': 'agentAccesses',
+    'ProfileGenComputingSummaryDefAccess': 'genComputingSummaryDefAccesses',
+}
+_PARSE_ENUM_SECTION = {
+    'TabVisibility': 'tabVisibilities',
+    'DataCategoryGroupVisibility': 'categoryGroupVisibilities',
+}
 
 # objectPermissions flag named by the permission label prefix of a
 # "Permission <label> depends on ..." failure (longest prefix first).
@@ -432,7 +472,7 @@ def _classify_objects(sf, org, names, io_threads):
     return out, None
 
 
-def _composite_describe(sf, org, api_version, names):
+def _composite_describe(sf, org, api_version, names, reason=None):
     """Describe up to ``_DESCRIBE_BATCH`` sObjects in ONE call through the
     REST composite batch resource (``sf api request rest``), via the same
     protected ``_run_sf`` machinery as every other sf call. Returns
@@ -447,7 +487,9 @@ def _composite_describe(sf, org, api_version, names):
             json.dump(body, f)
         cmd = [sf, 'api', 'request', 'rest',
                '/services/data/v%s/composite/batch' % api_version,
-               '--method', 'POST', '--body', tmp, '--target-org', org]
+               '--method', 'POST', '--body', '@' + tmp,
+               '-H', 'Content-Type: application/json',
+               '--target-org', org]
         res, err = _run_sf(cmd, sf, 'composite describe')
     finally:
         try:
@@ -455,12 +497,16 @@ def _composite_describe(sf, org, api_version, names):
         except OSError:
             pass
     if err or not isinstance(res, dict):
+        if reason is not None:
+            reason.append('sf error: %s' % (str(err or res)[:300],))
         return None
     payload = res
     if 'results' not in payload and isinstance(res.get('result'), dict):
         payload = res['result']
     results = payload.get('results')
     if not isinstance(results, list) or len(results) != len(names):
+        if reason is not None:
+            reason.append('unexpected response shape: %s' % (str(res)[:300],))
         return None
     out = {}
     for n, r in zip(names, results):
@@ -479,7 +525,7 @@ def _describe_many(sf, org, api_version, names, io_threads, log=None):
     that fails. Batches run in parallel (``io_threads``). Returns
     ``({name: describe_or_None}, stats)``; ``stats`` counts batch calls and
     single-describe fallbacks."""
-    state = {'ok': 0, 'fail': 0, 'singles': 0}
+    state = {'ok': 0, 'fail': 0, 'singles': 0, 'reason': ''}
     lock = threading.Lock()
     groups = [names[i:i + _DESCRIBE_BATCH]
               for i in range(0, len(names), _DESCRIBE_BATCH)]
@@ -498,13 +544,14 @@ def _describe_many(sf, org, api_version, names, io_threads, log=None):
     def _group(g):
         out = {}
         with lock:
-            # after two failed batch calls with no success the batch path is
-            # considered unsupported for this org/CLI: go straight to singles
-            use_batch = not (state['fail'] >= 2 and state['ok'] == 0)
+            use_batch = not state.get('disabled')
         if use_batch:
-            res = _composite_describe(sf, org, api_version, g)
+            why = []
+            res = _composite_describe(sf, org, api_version, g, reason=why)
             with lock:
                 state['ok' if res is not None else 'fail'] += 1
+                if res is None and not state['reason']:
+                    state['reason'] = why[0] if why else 'unknown'
             if res:
                 out.update(res)
         for n in g:
@@ -516,15 +563,27 @@ def _describe_many(sf, org, api_version, names, io_threads, log=None):
         if log:
             log('describe batch %d failed: %s' % (i, exc))
 
-    results = _parallel_map([(lambda g=g: _group(g)) for g in groups],
-                            io_threads, on_error=_on_error)
+    # ONE sequential probe batch first: the batch path is parallelized only
+    # when it works, otherwise every object goes straight to singles.
+    results = []
+    if groups:
+        results.append(_group(groups[0]))
+        if state['ok'] == 0:
+            state['disabled'] = True
+            if log:
+                log('describe: composite batch probe failed (%s); using '
+                    'single describes' % state['reason'])
+        results += _parallel_map(
+            [(lambda g=g: _group(g)) for g in groups[1:]],
+            io_threads, on_error=_on_error)
     described = {n: None for n in names}
     for res in results:
         if res:
             described.update(res)
     return described, {'batches_ok': state['ok'],
                        'batches_failed': state['fail'],
-                       'singles': state['singles']}
+                       'singles': state['singles'],
+                       'reason': state['reason']}
 
 
 def _object_excluded(name, desc):
@@ -769,6 +828,9 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None):
          '%d single describe(s)' % (len(scope), dstats['batches_ok'],
                                     dstats['batches_failed'],
                                     dstats['singles']))
+    if dstats.get('reason'):
+        _log('describe: first composite batch failure: %s'
+             % str(dstats['reason']).replace('\n', ' ')[:300])
 
     excluded = sorted(o for o in scope if _object_excluded(o, descs.get(o)))
     if excluded:
@@ -923,7 +985,8 @@ def _ensure_profile_defaults(root):
       entry but NO default gets ``default=true`` on the first visible entry
       (sorted by record type) - a Profile deploy rejects visible record
       types without a default;
-    * the profile gets ``default=true`` on its first application (sorted)
+    * the profile gets ``default=true`` on its first visible standard application (Sales/Service
+      first, else alphabetical)
       when no application is the default - a Profile deploy requires one.
 
     Existing defaults are never touched. Returns ``(rt_defaults, app)`` where
@@ -957,9 +1020,18 @@ def _ensure_profile_defaults(root):
     apps = [el for el in root if el.tag == M + 'applicationVisibilities']
     if apps and not any(
             (e.findtext(M + 'default') or '').strip() == 'true' for e in apps):
-        first = sorted(apps,
-                       key=lambda e: (e.findtext(M + 'application') or '')
-                       .strip())[0]
+        def _app_rank(e):
+            name = (e.findtext(M + 'application') or '').strip()
+            vis = (e.findtext(M + 'visible') or '').strip() == 'true'
+            if name in _PREFERRED_DEFAULT_APPS:
+                tier = _PREFERRED_DEFAULT_APPS.index(name)
+            elif name.startswith('standard__'):
+                tier = len(_PREFERRED_DEFAULT_APPS)
+            else:
+                tier = len(_PREFERRED_DEFAULT_APPS) + 1
+            return (0 if vis else 1, tier, name)
+
+        first = sorted(apps, key=_app_rank)[0]
         d = first.find(M + 'default')
         if d is None:
             d = etree.SubElement(first, M + 'default')
@@ -1069,6 +1141,87 @@ def grant_missing(profile_path, universe, ignore=None, object_caps=None,
             {'rt_defaults': rt_defaults, 'default_app': app})
 
 
+def _parse_error_section(problem, profile_path=None, line=None):
+    """Profile section a structural deploy error points at, or None."""
+    m = _INVALID_ELEMENT_RE.search(problem)
+    if m:
+        elem, typ = m.group(1), m.group(2)
+        if typ == 'Profile':
+            return elem if (elem in _ON_VALUES or elem in MERGE_TABLE
+                            or elem in _PROFILE_SINGLETONS) else None
+        return _PARSE_TYPE_SECTION.get(typ)
+    m = _INVALID_ENUM_RE.search(problem)
+    if m:
+        value, enum = m.group(1), m.group(2)
+        if enum in _PARSE_ENUM_SECTION:
+            return _PARSE_ENUM_SECTION[enum]
+        if profile_path and line:
+            try:
+                root = etree.parse(profile_path).getroot()
+            except Exception:
+                return None
+            for el in root:
+                if getattr(el, 'sourceline', None) == line:
+                    sec = el.tag.split('}')[-1]
+                    return sec if sec in _ON_VALUES else None
+        if profile_path:
+            # unique section holding the offending value, else unknown
+            try:
+                root = etree.parse(profile_path).getroot()
+            except Exception:
+                return None
+            found = {el.tag.split('}')[-1] for el in root
+                     if el.tag.split('}')[-1] in _ON_VALUES
+                     and any((c.text or '').strip() == value for c in el)}
+            if len(found) == 1:
+                return found.pop()
+    return None
+
+
+def revert_sections(path, original_path, sections):
+    """Put every entry of the given Profile `sections` back to the state of
+    `original_path` (entries added since are removed, original entries are
+    restored), in place. Returns the removed ``(section, key)`` list: the
+    entries that were NOT in the original."""
+    root = etree.parse(path).getroot()
+    original = []
+    if original_path and os.path.exists(original_path):
+        original = list(etree.parse(original_path).getroot())
+    orig_keys = {}
+    for el in original:
+        sec = el.tag.split('}')[-1]
+        if sec in sections and sec in MERGE_TABLE:
+            orig_keys.setdefault(sec, set()).add(_entry_key(sec, el))
+    removed = []
+    new_root = etree.Element(root.tag, nsmap=root.nsmap)
+    done = set()
+
+    def _restore(sec):
+        for oel in original:
+            if oel.tag.split('}')[-1] == sec:
+                new_root.append(deepcopy(oel))
+        done.add(sec)
+
+    for el in root:
+        sec = el.tag.split('}')[-1]
+        if sec not in sections:
+            new_root.append(deepcopy(el))
+            continue
+        if sec not in done:
+            _restore(sec)
+        if sec in MERGE_TABLE:
+            key = _entry_key(sec, el)
+            if key not in orig_keys.get(sec, set()):
+                removed.append(key)
+    for sec in sorted(sections):
+        if sec not in done:
+            _restore(sec)
+    etree.indent(new_root, space='    ')
+    with open(path, 'wb') as f:
+        f.write(tostring_xml(new_root))
+    return removed
+
+
 def plan_heal(component_failures, sf=None, org=None, profile_path=None,
               blocked=None):
     """Classify raw deploy component failures into a heal plan (dict):
@@ -1092,7 +1245,8 @@ def plan_heal(component_failures, sf=None, org=None, profile_path=None,
     re-added as a prerequisite (prevents add/drop cycles)."""
     blocked = blocked or set()
     plan = {'hard': set(), 'soft': set(), 'lower': set(), 'enable': set(),
-            'fix_default_app': False, 'parse_errors': [], 'unmapped': []}
+            'fix_default_app': False, 'parse_errors': [], 'unmapped': [],
+            'revert_sections': set()}
     labels = None
 
     def _labels():
@@ -1159,6 +1313,10 @@ def plan_heal(component_failures, sf=None, org=None, profile_path=None,
                                     m.group('req'), line, profile_path,
                                     _labels, blocked):
                 plan['unmapped'].append(problem)
+            continue
+        sec = _parse_error_section(problem, profile_path, line)
+        if sec:
+            plan['revert_sections'].add(sec)
             continue
         if _PARSE_ERROR_RE.search(problem):
             plan['parse_errors'].append(problem)
@@ -1457,6 +1615,10 @@ def write_onniscent_wic(path, flipped, granted, dropped, normalized,
                   '  (permissions that restrict or force; never turned ON, '
                   'existing value untouched)']
         lines += ['  %s' % n for n in extra['skipped_restrictive']]
+    if extra.get('reverted'):
+        lines += ['', 'REVERTED (parse error): %d section(s) put back to the '
+                  'original state' % len(extra['reverted'])]
+        lines += ['  %s' % n for n in extra['reverted']]
     if extra.get('restored'):
         lines += ['', 'RESTORED (rejected after the flip, back to the '
                   'original value): %d' % len(extra['restored'])]

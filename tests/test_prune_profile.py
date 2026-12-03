@@ -4116,6 +4116,126 @@ class TestOnniscent(unittest.TestCase):
         finally:
             rp._run_sf, rp.describe_object = orig_run, orig_desc
 
+    def test_composite_describe_command_uses_file_body_prefix(self):
+        from prune_profile import repair as rp
+        seen = {}
+
+        def fake(cmd, sf, label):
+            seen['cmd'] = cmd
+            return None, 'boom'
+        orig = rp._run_sf
+        rp._run_sf = fake
+        try:
+            why = []
+            self.assertIsNone(rp._composite_describe('sf', 'o', '60.0',
+                                                     ['ObjA'], reason=why))
+        finally:
+            rp._run_sf = orig
+        cmd = seen['cmd']
+        self.assertTrue(cmd[cmd.index('--body') + 1].startswith('@'))
+        self.assertIn('Content-Type: application/json', cmd)
+        self.assertIn('boom', why[0])
+
+    def test_describe_many_probe_failure_skips_batch_for_the_rest(self):
+        from prune_profile import repair as rp
+        names = ['Obj%d' % i for i in range(60)]
+        calls = []
+        orig_run, orig_desc = rp._run_sf, rp.describe_object
+        rp._run_sf = lambda cmd, sf, label: (calls.append(1), (None, 'nope'))[1]
+        rp.describe_object = lambda sf, org, n: ({'name': n, 'fields': []}, None)
+        try:
+            described, st = rp._describe_many('sf', 'o', '60.0', names, 4)
+        finally:
+            rp._run_sf, rp.describe_object = orig_run, orig_desc
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(st['singles'], 60)
+        self.assertEqual(st['batches_failed'], 1)
+        self.assertIn('nope', st['reason'])
+        self.assertTrue(all(described[n] for n in names))
+
+    def test_grant_uses_canonical_agent_and_config_keys(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(''))
+            xml, _g, _s, _d = pp.grant_missing(
+                p, {'agentAccesses': ['AgentA'],
+                    'genComputingSummaryDefAccesses': ['CfgA']})
+        r = pp.etree.fromstring(xml)
+        ns = '{%s}' % self.NS
+        ag = [e for e in r if e.tag == ns + 'agentAccesses'][0]
+        cf = [e for e in r if e.tag == ns + 'genComputingSummaryDefAccesses'][0]
+        self.assertEqual(ag.findtext(ns + 'agentName'), 'AgentA')
+        self.assertIsNone(ag.find(ns + 'agent'))
+        self.assertEqual(cf.findtext(ns + 'configName'), 'CfgA')
+        self.assertIsNone(cf.find(ns + 'name'))
+
+    def test_grant_prefers_standard_default_app(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(''))
+            _xml, _g, _s, defaults = pp.grant_missing(
+                p, {'applicationVisibilities': [
+                    'CustomApp', 'standard__Other', 'standard__LightningSales']})
+        self.assertEqual(defaults['default_app'], 'standard__LightningSales')
+
+    def test_plan_heal_maps_structural_errors_to_sections(self):
+        from prune_profile import repair as rp
+        plan = rp.plan_heal([
+            {'problem': 'Error parsing file: Element {http://soap.sforce.com/'
+                        '2006/04/metadata}agent invalid at this location in '
+                        'type ProfileAgentAccess'},
+            {'problem': 'Error parsing file: Element {http://soap.sforce.com/'
+                        '2006/04/metadata}loginHours invalid at this location '
+                        'in type Profile'}])
+        self.assertEqual(plan['revert_sections'],
+                         {'agentAccesses', 'loginHours'})
+        self.assertEqual(plan['parse_errors'], [])
+
+    def test_heal_reverts_section_on_structural_error(self):
+        from prune_profile import cli as cl
+        orig_xml = self._profile(
+            '<classAccesses><apexClass>A_cls</apexClass>'
+            '<enabled>true</enabled></classAccesses>')
+        cur_xml = self._profile(
+            '<agentAccesses><agentName>AgentA</agentName>'
+            '<enabled>true</enabled></agentAccesses>\n'
+            '<classAccesses><apexClass>A_cls</apexClass>'
+            '<enabled>true</enabled></classAccesses>')
+        bad = [{'problem': 'Error parsing file: Element {http://soap.sforce.'
+                           'com/2006/04/metadata}agent invalid at this '
+                           'location in type ProfileAgentAccess'}]
+        rounds = [('FAILED', bad), ('clean', [])]
+        orig = cl._validate_profile_dry_run
+        cl._validate_profile_dry_run = lambda *a, **k: rounds.pop(0)
+        args = types.SimpleNamespace(max_iter=5000, api_version='60.0',
+                                     poll_interval=1, job_timeout=1)
+        logger = types.SimpleNamespace(log=lambda *a, **k: None)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                p = os.path.join(d, 'p.xml')
+                po = os.path.join(d, 'o.xml')
+                write_text(p, cur_xml)
+                write_text(po, orig_xml)
+                dropped, hi = [], {}
+                cl._onniscent_heal('sf', args, p, 'Prof', 'o', d, logger,
+                                   dropped, original_path=po, heal_info=hi)
+                with open(p, encoding='utf-8') as f:
+                    out = f.read()
+        finally:
+            cl._validate_profile_dry_run = orig
+        self.assertNotIn('agentAccesses', out)
+        self.assertIn('A_cls', out)
+        self.assertEqual(dropped, [('agentAccesses', 'AgentA')])
+        self.assertEqual(hi['reverted'], {'agentAccesses'})
+
+    def test_heal_fails_when_reverted_section_is_rejected_again(self):
+        bad = [{'problem': "Error parsing file: 'zzz' is not a valid value "
+                           "for the enum 'TabVisibility'"}]
+        xml = self._profile('<tabVisibilities><tab>T</tab>'
+                            '<visibility>zzz</visibility></tabVisibilities>')
+        err, _dropped, _hi = self._heal(
+            [('FAILED', bad), ('FAILED', bad + bad)], xml)
+        self.assertIsNotNone(err)
     def test_object_excluded_needs_two_signals(self):
         from prune_profile import repair as rp
         ro = {'createable': False, 'updateable': False, 'deletable': False}

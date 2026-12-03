@@ -6,7 +6,7 @@ error-type -> (block, child, mode) mapping that drives the pruning. Kept free
 of I/O so every other module can import it without side effects.
 """
 
-__version__ = '2.24.6'
+__version__ = '2.24.7'
 __author__ = "Lorenzo D'Aleo"
 __email__ = 'turbolino.dev@proton.me'
 AUTHOR_NOTE = "Made with <3 by %s (%s)" % (__author__, __email__)
@@ -124,6 +124,7 @@ BLOCK_MAP = {
         ('agentAccesses', 'agent', 'exact'),
     ],
     'GenComputingSummaryDefinition': [
+        ('genComputingSummaryDefAccesses', 'configName', 'exact'),
         ('genComputingSummaryDefAccesses', 'name', 'exact'),
         ('genComputingSummaryDefAccesses', 'genComputingSummaryDef', 'exact'),
     ],
@@ -165,7 +166,8 @@ LISTABLE = {
     'DataCategoryGroup':  [('categoryGroupVisibilities', 'dataCategoryGroup')],
     'AgentDefinition':    [('agentAccesses', 'agentName'),
                            ('agentAccesses', 'agent')],
-    'GenComputingSummaryDefinition': [('genComputingSummaryDefAccesses', 'name'),
+    'GenComputingSummaryDefinition': [('genComputingSummaryDefAccesses', 'configName'),
+                                      ('genComputingSummaryDefAccesses', 'name'),
                                       ('genComputingSummaryDefAccesses', 'genComputingSummaryDef')],
 }
 

@@ -58,8 +58,8 @@ MERGE_TABLE = {
     'servicePresenceStatusAccesses': ('servicePresenceStatus', {'enabled': 'false'}),
     'categoryGroupVisibilities': ('dataCategoryGroup', {'visibility': 'NONE'}),
     'userPermissions': ('name', {'enabled': 'false'}),
-    'agentAccesses': ('agent', {'enabled': 'false'}),
-    'genComputingSummaryDefAccesses': ('name', {'enabled': 'false'}),
+    'agentAccesses': ('agentName', {'enabled': 'false'}),
+    'genComputingSummaryDefAccesses': ('configName', {'enabled': 'false'}),
 }
 
 # Sections with no expressible "off" value: they can be omitted (a no-op) but

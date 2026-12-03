@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.7] - 2026-12-05
+
+### Fixed
+
+- **`--onniscent`**: generated `agentAccesses` use the schema key `agentName`
+  (was `agent`, rejected by the deploy) and `genComputingSummaryDefAccesses`
+  use `configName`; reading accepts the legacy and canonical names.
+- Heal: a structural deploy error (`Element X invalid at this location in
+  type ProfileYyy`, `'V' is not a valid value for the enum 'Zzz'`) is no
+  longer fatal: the affected section is reverted to the original profile,
+  logged as WARNING and reported as `REVERTED (parse error)`; a section
+  rejected again after the revert, or an unmappable message, still aborts.
+- Describe: the composite batch passes its body as `@file` with a JSON
+  Content-Type header (it never worked before), the first failure reason is
+  logged, and ONE sequential probe batch decides whether the rest run in
+  parallel or fall back to single describes.
+- A profile created from scratch defaults to a visible standard application
+  (Lightning Sales / Service / Sales, then any `standard__*`).
 ## [2.24.6] - 2026-12-04
 
 ### Fixed

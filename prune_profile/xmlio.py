@@ -596,7 +596,8 @@ def extract_common_members(groups):
         elif block == 'genComputingSummaryDefAccesses':
             for el in els:
                 add('GenComputingSummaryDefinition',
-                    _txt(el, 'genComputingSummaryDef') or _txt(el, 'name'))
+                    _txt(el, 'configName') or _txt(el, 'genComputingSummaryDef')
+                    or _txt(el, 'name'))
 
     # Drop standard types (they are always present in every org).
     out.pop('StandardObject', None)

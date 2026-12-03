@@ -76,6 +76,7 @@ from .repair import (ONNISCENT_MAX_HEAL_ROUNDS,
                      ONNISCENT_STANDARD_LOCK_ROUNDS, apply_heal_actions,
                      build_universe, entry_removals_from_failures,
                      flip_profile_on, grant_missing, plan_heal,
+                     revert_sections,
                      standard_restore_rules, strip_flagged_entries,
                      write_onniscent_wic)
 from .retrieve import retrieve_profiles
@@ -1626,6 +1627,8 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
     heal_info = heal_info if heal_info is not None else {}
     heal_info.setdefault('restored', set())
     heal_info.setdefault('lowered', 0)
+    heal_info.setdefault('reverted', set())
+    reverted = heal_info['reverted']
     restored = heal_info['restored']
     blocked = set()
     seen = set()
@@ -1651,7 +1654,7 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
         # same failures AND no state change since then = a real loop
         sig = (frozenset(str((f or {}).get('problem', '')) for f in cf),
                len(restored), len(blocked), len(dropped_set),
-               heal_info['lowered'])
+               heal_info['lowered'], len(reverted))
         if sig in seen:
             _fail('the dry-run reports the same failures as a previous '
                   'round: no progress (%d failure(s))' % len(sig[0]))
@@ -1660,6 +1663,24 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
         if plan['parse_errors']:
             _fail('the deploy could not parse the profile: %s'
                   % plan['parse_errors'][0][:200])
+        rev_secs = set(plan.get('revert_sections') or ())
+        again = rev_secs & reverted
+        if again:
+            _fail('the deploy still rejects section %s after reverting it '
+                  'to the original: %s' % (', '.join(sorted(again)),
+                                           str(cf[0].get('problem', ''))[:200]))
+        rev_removed = []
+        if rev_secs:
+            rev_removed = revert_sections(path, original_path, rev_secs)
+            reverted.update(rev_secs)
+            logger.log('  WARNING: the deploy rejected the structure of '
+                       'section(s) %s: reverted to the original state '
+                       '(%d added entr(ies) removed)'
+                       % (', '.join(sorted(rev_secs)), len(rev_removed)))
+            for key in rev_removed:
+                if key not in dropped_set:
+                    dropped_set.add(key)
+                    dropped.append(key)
         if standard_profile and plan['soft']:
             lock_rounds += 1
             if lock_rounds == ONNISCENT_STANDARD_LOCK_ROUNDS:
@@ -1678,7 +1699,8 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
                 dropped.append(key)
         heal_info['lowered'] += stats['lowered']
         changed = (len(stats['removed']) + stats['restored']
-                   + stats['lowered'] + stats['enabled'] + stats['defaults'])
+                   + stats['lowered'] + stats['enabled'] + stats['defaults']
+                   + len(rev_secs))
         logger.log('  WARNING: dry-run not clean; removed %d, restored %d, '
                    'lowered %d flag(s), enabled %d prerequisite(s)'
                    % (len(stats['removed']), stats['restored'],
@@ -1903,6 +1925,7 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
         'standard_skipped_grants': info.get('standard_skipped_grants', 0),
         'skipped_restrictive': info.get('skipped_restrictive', []),
         'restored': heal_info.get('restored', set()),
+        'reverted': sorted(heal_info.get('reverted', set())),
         'lowered': heal_info.get('lowered', 0),
         'excluded_objects': info.get('excluded_objects', []),
         'incomplete': list(info.get('incomplete', [])),
