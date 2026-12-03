@@ -130,6 +130,9 @@ _RESTRICTIVE_USER_PERMISSION_PREFIXES = ('Hide', 'Force', 'Disable',
 # cli._onniscent_heal) and the share of failed object describes tolerated
 # before the run aborts instead of delivering an incomplete profile.
 ONNISCENT_MAX_HEAL_ROUNDS = 200
+# standard profile: lock rounds before every userPermission is bulk-restored
+ONNISCENT_STANDARD_LOCK_ROUNDS = 8
+_NO_ELEMENT_RE = re.compile(r'no\s+(\w+)\s+named\s+(\S+)\s+found')
 _MAX_DESCRIBE_FAIL_RATIO = 0.20
 
 # Composite batch size for the describe fan-out (API limit: 25 subrequests).
@@ -359,7 +362,8 @@ def flip_profile_on(profile_path, ignore=None, object_caps=None, info=None):
         else:
             already_on += 1
     if info is not None:
-        info['skipped_restrictive'] = sorted(set(skipped))
+        info['skipped_restrictive'] = sorted(
+            set(info.get('skipped_restrictive') or ()) | set(skipped))
     etree.indent(root, space='    ')
     return tostring_xml(root), counts, already_on
 
@@ -1102,6 +1106,10 @@ def plan_heal(component_failures, sf=None, org=None, profile_path=None,
         line = (f or {}).get('lineNumber')
         line = line if isinstance(line, int) and line > 0 else None
         rr = resolve_error(problem)
+        if not rr:
+            mm = _NO_ELEMENT_RE.search(problem)
+            if mm and mm.group(1) in BLOCK_MAP:
+                rr = (mm.group(1), mm.group(2))
         if rr:
             typ, member = rr
             if typ in ('CustomField', 'StandardField'):
@@ -1109,6 +1117,14 @@ def plan_heal(component_failures, sf=None, org=None, profile_path=None,
                 continue
             for section, child, mode in BLOCK_MAP.get(typ, []):
                 plan['hard'].add((section, child, mode, member))
+            if typ in ('CustomObject', 'StandardObject'):
+                # everything else the profile says about a missing object
+                plan['hard'].add(('fieldPermissions', 'field', 'prefix', member))
+                plan['hard'].add(('recordTypeVisibilities', 'recordType',
+                                  'prefix', member))
+                plan['hard'].add(('tabVisibilities', 'tab', 'exact', member))
+                plan['hard'].add(('tabVisibilities', 'tab', 'exact',
+                                  'standard-' + member))
             continue
         m = _STANDARD_PROFILE_RES.search(problem)
         if m:
@@ -1181,6 +1197,18 @@ def _plan_dependency(plan, dep_label, req_text, line, profile_path, labels,
         # dependent (restored to its original value when it had one)
         plan['soft'].add(('userPermissions', 'name', 'exact', dep_api))
     return True
+
+
+def standard_restore_rules(path, restored):
+    """Soft rules covering every userPermissions entry of `path` not yet
+    restored (used to give up flipping a standard profile's permissions)."""
+    rules = set()
+    for el in etree.parse(path).getroot():
+        if el.tag == M + 'userPermissions':
+            name = (el.findtext(M + 'name') or '').strip()
+            if name and ('userPermissions', name) not in restored:
+                rules.add(('userPermissions', 'name', 'exact', name))
+    return rules
 
 
 def entry_removals_from_failures(component_failures, sf=None, org=None,

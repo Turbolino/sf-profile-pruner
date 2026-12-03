@@ -4136,6 +4136,83 @@ class TestOnniscent(unittest.TestCase):
         self.assertEqual(flags['allowEdit'], 'true')
 
 
+    def test_plan_heal_missing_object_drops_related_entries(self):
+        from prune_profile import repair as rp
+        plan = rp.plan_heal([{'problem': 'no CustomObject named Thing__ViewStat found'}])
+        self.assertIn(('objectPermissions', 'object', 'exact', 'Thing__ViewStat'),
+                      plan['hard'])
+        self.assertIn(('fieldPermissions', 'field', 'prefix', 'Thing__ViewStat'),
+                      plan['hard'])
+        self.assertIn(('recordTypeVisibilities', 'recordType', 'prefix',
+                       'Thing__ViewStat'), plan['hard'])
+
+    def _heal(self, cf_rounds, xml, standard=False):
+        from prune_profile import cli as cl
+        rounds = list(cf_rounds)
+        orig = cl._validate_profile_dry_run
+        cl._validate_profile_dry_run = lambda *a, **k: (
+            rounds.pop(0) if rounds else ('FAILED', rounds_last[0]))
+        rounds_last = [rounds[-1][1]] if rounds else [[]]
+        args = types.SimpleNamespace(max_iter=5000, api_version='60.0',
+                                     poll_interval=1, job_timeout=1)
+        logger = types.SimpleNamespace(log=lambda *a, **k: None)
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            po = os.path.join(d, 'o.xml')
+            write_text(p, xml)
+            write_text(po, xml)
+            dropped, hi = [], {}
+            try:
+                cl._onniscent_heal('sf', args, p, 'Prof', 'o', d, logger,
+                                   dropped, original_path=po, heal_info=hi,
+                                   standard_profile=standard)
+                err = None
+            except cl.OnniscentHealError as e:
+                err = e
+            finally:
+                cl._validate_profile_dry_run = orig
+            return err, dropped, hi
+
+    def test_heal_aborts_when_failures_cannot_be_fixed(self):
+        xml = self._profile('<classAccesses><apexClass>A_cls</apexClass>'
+                            '<enabled>true</enabled></classAccesses>')
+        bad = [{'problem': 'Some unmappable deploy message'}]
+        err, dropped, _hi = self._heal([('FAILED', bad)], xml)
+        self.assertIsNotNone(err)
+        self.assertIn('no progress', str(err))
+        self.assertEqual(dropped, [])
+
+    def test_heal_drops_missing_object_then_clean(self):
+        xml = self._profile(
+            '<objectPermissions><object>Thing__ViewStat</object>'
+            '<allowRead>true</allowRead></objectPermissions>')
+        bad = [{'problem': 'In field: object - no CustomObject named Thing__ViewStat found'}]
+        err, dropped, _hi = self._heal([('FAILED', bad), ('clean', [])], xml)
+        self.assertIsNone(err)
+        self.assertEqual(dropped, [('objectPermissions', 'Thing__ViewStat')])
+
+    def test_heal_standard_profile_bulk_restores_after_lock_rounds(self):
+        from prune_profile import repair as rp
+        n = rp.ONNISCENT_STANDARD_LOCK_ROUNDS
+        perms = ''.join('<userPermissions><enabled>true</enabled><name>P%d</name>'
+                        '</userPermissions>' % i for i in range(n + 2))
+        rounds = [('FAILED', [{'problem': 'You may not modify the permission '
+                                          'Label%d while editing a Standard Profile' % i,
+                               'lineNumber': 0}]) for i in range(n)]
+        rounds.append(('clean', []))
+        # labels unknown + no usable line number: map through a patched label map
+        orig = rp._user_permission_label_map
+        rp._user_permission_label_map = lambda sf, org: {
+            'Label%d' % i: 'P%d' % i for i in range(n)}
+        try:
+            err, dropped, hi = self._heal(rounds, self._profile(perms),
+                                          standard=True)
+        finally:
+            rp._user_permission_label_map = orig
+        self.assertIsNone(err)
+        self.assertGreaterEqual(len(hi['restored']), n + 2)
+
+
 class TestSfErrors(unittest.TestCase):
     """sf JSON error envelopes are flattened into clear messages, and a
     missing/unauthenticated org is reported as such (not as a generic

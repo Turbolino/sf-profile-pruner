@@ -72,10 +72,12 @@ from .merge import (PROFILE_EXCLUSIVE_SECTIONS,
                     write_diff_xml, write_manual_ops,
                     write_prune_what_is_changed, write_what_is_changed)
 from .parallel import run_parallel
-from .repair import (ONNISCENT_MAX_HEAL_ROUNDS, apply_heal_actions,
+from .repair import (ONNISCENT_MAX_HEAL_ROUNDS,
+                     ONNISCENT_STANDARD_LOCK_ROUNDS, apply_heal_actions,
                      build_universe, entry_removals_from_failures,
                      flip_profile_on, grant_missing, plan_heal,
-                     strip_flagged_entries, write_onniscent_wic)
+                     standard_restore_rules, strip_flagged_entries,
+                     write_onniscent_wic)
 from .retrieve import retrieve_profiles
 from .sfcli import (deploy, describe_object, dry_run, field_data_types,
                     find_sf, list_metadata, org_api_version, org_username,
@@ -1612,7 +1614,8 @@ class OnniscentHealError(Exception):
 
 
 def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
-                    original_path=None, heal_info=None):
+                    original_path=None, heal_info=None,
+                    standard_profile=False):
     """Dry-run the repaired profile (whole file, never chunked) and fix what
     the deploy rejects: non-existent entries are dropped, refused flips go
     back to the original value, impossible object flags are lowered, missing
@@ -1626,6 +1629,7 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
     restored = heal_info['restored']
     blocked = set()
     seen = set()
+    lock_rounds = 0
     dropped_set = set(dropped)
     cap = args.max_iter if args.max_iter > 0 else ONNISCENT_MAX_HEAL_ROUNDS
     cap = min(cap, ONNISCENT_MAX_HEAL_ROUNDS)
@@ -1644,15 +1648,28 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
         if not cf:
             _fail('the dry-run failed without component errors (%s): cannot '
                   'heal' % validation)
-        sig = frozenset(str((f or {}).get('problem', '')) for f in cf)
+        # same failures AND no state change since then = a real loop
+        sig = (frozenset(str((f or {}).get('problem', '')) for f in cf),
+               len(restored), len(blocked), len(dropped_set),
+               heal_info['lowered'])
         if sig in seen:
             _fail('the dry-run reports the same failures as a previous '
-                  'round: no progress (%d failure(s))' % len(sig))
+                  'round: no progress (%d failure(s))' % len(sig[0]))
         seen.add(sig)
         plan = plan_heal(cf, sf, org, path, blocked)
         if plan['parse_errors']:
             _fail('the deploy could not parse the profile: %s'
                   % plan['parse_errors'][0][:200])
+        if standard_profile and plan['soft']:
+            lock_rounds += 1
+            if lock_rounds == ONNISCENT_STANDARD_LOCK_ROUNDS:
+                # the platform reports one locked permission per dry-run:
+                # past the threshold put every userPermission back to its
+                # original value in one step instead of ~15s per round
+                plan['soft'] |= standard_restore_rules(path, restored)
+                logger.log('  WARNING: standard profile: %d lock round(s); '
+                           'restoring ALL userPermissions to their original '
+                           'values' % lock_rounds)
         stats = apply_heal_actions(path, original_path, plan, restored,
                                    blocked)
         for key in stats['removed']:
@@ -1802,8 +1819,19 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
                    'be granted (only existing ones are flipped).')
     info = {'object_caps': {}, 'skipped_restrictive': [],
             'excluded_objects': [], 'incomplete': []}
-    xml, flipped, already_on = flip_profile_on(original_copy, ignore=ignore,
-                                               info=info)
+    # The universe (describe-derived object capabilities) is built BEFORE the
+    # flip so existing objectPermissions are not set to flags the object
+    # cannot carry.
+    try:
+        universe = build_universe(sf, dest_org, args.api_version, logger=logger,
+                                  io_threads=args.io_threads_number,
+                                  info=info)
+    except RuntimeError as e:
+        print('ERROR: %s' % e)
+        sys.exit(2)
+    xml, flipped, already_on = flip_profile_on(
+        original_copy, ignore=ignore, object_caps=info.get('object_caps'),
+        info=info)
     work_dir = os.path.join(out_dir, '.work')
     os.makedirs(work_dir, exist_ok=True)
     flipped_path = os.path.join(work_dir, 'onniscent-flipped-%s'
@@ -1814,13 +1842,6 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
                % (sum(flipped.values()), already_on))
 
     # 2. grant every org element missing from the profile.
-    try:
-        universe = build_universe(sf, dest_org, args.api_version, logger=logger,
-                                  io_threads=args.io_threads_number,
-                                  info=info)
-    except RuntimeError as e:
-        print('ERROR: %s' % e)
-        sys.exit(2)
     xml, granted, synthesized, defaults = grant_missing(
         flipped_path, universe, ignore=ignore,
         object_caps=info.get('object_caps'),
@@ -1871,7 +1892,8 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
         final_path = _onniscent_heal(sf, args, full_path, dest_profile_name,
                                      dest_org, out_dir, logger, dropped,
                                      original_path=original_copy,
-                                     heal_info=heal_info)
+                                     heal_info=heal_info,
+                                     standard_profile=standard_profile)
     except OnniscentHealError as e:
         heal_error = e
         final_path = e.path or full_path

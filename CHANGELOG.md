@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.6] - 2026-12-04
+
+### Fixed
+
+- **`--onniscent`**: the org universe is built before the flip, so existing
+  objectPermissions are no longer flipped to flags the object cannot carry.
+- Heal: a missing object (`no CustomObject named X found`, also without the
+  `In ...:` prefix) now also drops its record type visibilities and tab entries.
+- Heal: the loop guard no longer aborts a round that follows a restore/lower/
+  drop (it only stops when failures AND heal state are unchanged).
+- Standard profiles: after 8 lock rounds (one locked permission per dry-run)
+  every userPermission is restored to its original value in one step.
+- Restrictive-permission report no longer loses the universe's entries.
+
 ## [2.24.5] - 2026-12-04
 
 ### Fixed
