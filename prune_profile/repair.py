@@ -174,6 +174,12 @@ _DEPENDS_RE = re.compile(
     r'Permission\s+(?P<dep>.+?)\s+depends on\s+(?:permission\(s\):?\s*)?'
     r'(?P<req>.+?)\.?\s*$')
 _DEFAULT_APP_RE = re.compile(r'remove the only default app', re.I)
+_INVALID_FIELD_PERM_RE = re.compile(
+    r'Invalid field permission field name\s*:?\s*(\S+?)\s+field\s*:?\s*'
+    r'(\S+?)[\s.]*$', re.I)
+_LICENSE_PERM_RE = re.compile(
+    r"user license doesn'?t allow the permission\s*:?\s*([A-Za-z0-9_]+)",
+    re.I)
 _PARSE_ERROR_RE = re.compile(
     r'error parsing file|parse error|premature end|not well-formed|'
     r'unexpected element|content is not allowed in prolog', re.I)
@@ -356,7 +362,8 @@ def object_caps_from_describe(desc, sharing_model=None):
     }
 
 
-def flip_profile_on(profile_path, ignore=None, object_caps=None, info=None):
+def flip_profile_on(profile_path, ignore=None, object_caps=None, info=None,
+                    standard_profile=False):
     """Turn every permission entry already present ON, in place (new XML).
 
     Sections absent from ``_ON_VALUES`` (layoutAssignments, loginFlows,
@@ -368,11 +375,14 @@ def flip_profile_on(profile_path, ignore=None, object_caps=None, info=None):
     capabilities}``) keeps objectPermissions flags the object cannot carry
     untouched. Returns ``(xml_bytes, flipped_by_section, already_on)`` where
     ``already_on`` is the number of entries already at their full-access
-    value."""
+    value. With `standard_profile` the objectPermissions of STANDARD objects
+    are left as they are (Metadata API: from API 50.0 editing standard objects
+    on standard profiles is disabled; listed in `info['standard_objects_skipped']`)."""
     root = etree.parse(profile_path).getroot()
     counts = {}
     already_on = 0
     skipped = []
+    std_skipped = []
     for el in root:
         section = el.tag.split('}')[-1]
         if section not in _ON_VALUES:
@@ -385,6 +395,10 @@ def flip_profile_on(profile_path, ignore=None, object_caps=None, info=None):
             if is_restrictive_permission(pname):
                 skipped.append(pname)
                 continue
+        elif section == 'objectPermissions' and standard_profile and (
+                '__' not in (el.findtext(M + 'object') or '')):
+            std_skipped.append((el.findtext(M + 'object') or '').strip())
+            continue
         elif section == 'objectPermissions' and object_caps:
             oname = (el.findtext(M + 'object') or '').strip()
             allowed = object_flags(object_caps.get(oname))
@@ -404,6 +418,8 @@ def flip_profile_on(profile_path, ignore=None, object_caps=None, info=None):
     if info is not None:
         info['skipped_restrictive'] = sorted(
             set(info.get('skipped_restrictive') or ()) | set(skipped))
+        info['standard_objects_skipped'] = sorted(
+            set(info.get('standard_objects_skipped') or ()) | set(std_skipped))
     etree.indent(root, space='    ')
     return tostring_xml(root), counts, already_on
 
@@ -668,7 +684,72 @@ def _org_metadata_types(sf, org):
     return {str(m.get('xmlName')) for m in objs if m.get('xmlName')}
 
 
-def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None):
+def _picklist_values(sf, org, sobject, field):
+    """Active values of a (restricted) picklist field via describe, as a set.
+    Returns (set_or_None, err). Used as an authoritative oracle: the
+    ``SobjectType`` picklists of ObjectPermissions / FieldPermissions list the
+    objects the platform accepts in those permission rows."""
+    d, err = describe_object(sf, org, sobject)
+    if d is None:
+        return None, err or 'describe failed'
+    for f in d.get('fields') or []:
+        if f.get('name') == field:
+            vals = {str(v.get('value')) for v in f.get('picklistValues') or []
+                    if v.get('value') and v.get('active', True)}
+            if vals:
+                return vals, None
+            return None, '%s.%s has no picklist values' % (sobject, field)
+    return None, '%s.%s not found in the describe' % (sobject, field)
+
+
+# Standard Account fields that are NOT Person Account mirrors.
+_PERSON_NON_MIRRORS = {'IsPersonAccount', 'PersonContactId'}
+
+
+def person_mirror_fields(account_names, contact_names=None):
+    """Account fields that merely mirror Contact fields on a Person Account.
+    Their field-level security lives on the Contact field, a deploy rejects
+    them on Account. Data rule first: ``X__pc`` mirrors Contact ``X__c`` and
+    a standard ``PersonXxx`` mirrors Contact ``Xxx`` when the Contact describe
+    is available; otherwise the name rule (any ``__pc`` / ``Person*``)."""
+    out = set()
+    for n in account_names:
+        if n in _PERSON_NON_MIRRORS:
+            continue
+        if n.endswith('__pc'):
+            if contact_names is None or (n[:-4] + '__c') in contact_names:
+                out.add(n)
+        elif n.startswith('Person') and not n.endswith('__c'):
+            if contact_names is None or n[6:] in contact_names:
+                out.add(n)
+    return out
+
+
+def proven_user_permissions(sf, org, license_name, perm_fields, block=100):
+    """userPermission names active on at least one profile-owned PermissionSet
+    of ``license_name`` (a permission some profile of that license already
+    carries is accepted by the platform for it). ``perm_fields`` are the
+    ``PermissionsXxx`` field names. Returns (set_or_None, err); any failing
+    block makes the whole proof unavailable (None)."""
+    lic = str(license_name).replace('\\', '\\\\').replace("'", "\\'")
+    proven = set()
+    for i in range(0, len(perm_fields), block):
+        blk = perm_fields[i:i + block]
+        recs, err = soql_query(
+            sf, org,
+            'SELECT %s FROM PermissionSet WHERE IsOwnedByProfile = true '
+            "AND Profile.UserLicense.Name = '%s'" % (', '.join(blk), lic))
+        if recs is None:
+            return None, err or 'SOQL failed'
+        for r in recs:
+            for k in blk:
+                if r.get(k):
+                    proven.add(k[11:])
+    return proven, None
+
+
+def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None,
+                   license_name=None):
     """Enumerate the org into a ``{section: [member, ...]}`` grant universe
     for a Profile. Read-only and best-effort per section: a failing oracle
     only skips its own section (logged), it never fails the run. Members are
@@ -838,9 +919,31 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None):
         info['excluded_objects'] = excluded
         _log('excluded %d non-permissionable object(s): %s'
              % (len(excluded), ', '.join(excluded[:8])))
+    # Object oracle (R12, second signal): ObjectPermissions.SobjectType is a
+    # restricted picklist of the objects the platform accepts. It only gates
+    # NEW grants (entries already in a profile are never removed).
+    op_pick, op_err = _picklist_values(sf, org, 'ObjectPermissions',
+                                       'SobjectType')
+    if op_pick is None:
+        _log('ObjectPermissions picklist unavailable: %s' % op_err)
+        info['incomplete'].append(
+            'ObjectPermissions picklist unavailable (%s): objects not '
+            'cross-checked' % op_err)
+    else:
+        not_pick = sorted(o for o in objects if o not in op_pick)
+        info['skipped_not_picklist_objects'] = not_pick
+        objects.difference_update(not_pick)
+        _log('ObjectPermissions picklist: %d value(s); %d object(s) not '
+             'granted (not in the picklist)' % (len(op_pick), len(not_pick)))
     _add('objectPermissions', objects)
     field_scope = sorted(objects)
-
+    fp_pick, fp_err = _picklist_values(sf, org, 'FieldPermissions',
+                                       'SobjectType')
+    if fp_pick is None:
+        _log('FieldPermissions picklist unavailable: %s' % fp_err)
+        info['incomplete'].append(
+            'FieldPermissions picklist unavailable (%s): field entities not '
+            'cross-checked' % fp_err)
     failed_describe = [o for o in field_scope if descs.get(o) is None]
     if field_scope:
         _log('describe failures: %d/%d' % (len(failed_describe),
@@ -913,13 +1016,39 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None):
     describe_only = 0
     fallback_objs = []
     no_source = []
+    mirrors = set()
+    describe_not_fd = {}
+    not_fp_pick = []
+    acc_d = descs.get('Account')
+    if acc_d is not None and 'Account' in described_fields and any(
+            f.get('name') == 'PersonContactId'
+            for f in acc_d.get('fields') or []):
+        con_d = descs.get('Contact')
+        con_names = None
+        if con_d is not None:
+            con_names = {str(f['name']) for f in con_d.get('fields') or []
+                         if f.get('name')}
+        mirrors = person_mirror_fields(described_fields['Account'],
+                                       con_names)
     for o in field_scope:
+        if fp_pick is not None and o not in fp_pick:
+            if o in described_fields or o in fd_by_obj:
+                not_fp_pick.append(o)
+            continue
         if o in described_fields:
+            # Describe AND FieldDefinition must agree (R12): describe-only
+            # fields (e.g. compound address components) are rejected by the
+            # deploy.
             names = described_fields[o]
             fd = fd_by_obj.get(o)
             if fd is not None:
                 fd_only += len(fd - names)
                 describe_only += len(names - fd)
+                if names - fd:
+                    describe_not_fd[o] = sorted(names - fd)
+                names = names & fd
+            if o == 'Account' and mirrors:
+                names = names - mirrors
         elif o in fd_by_obj:
             names = fd_by_obj[o]
             fallback_objs.append(o)
@@ -929,10 +1058,20 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None):
         field_names.extend('%s.%s' % (o, f) for f in names)
     _log('field sources: describe primary for %d object(s); FieldDefinition '
          'cross-check: %d field(s) only in FieldDefinition (not granted: not '
-         'permissionable per describe), %d only in describe (granted); '
+         'permissionable per describe), %d only in describe (not granted: not in FieldDefinition); '
          'FieldDefinition fallback for %d object(s)'
          % (len(described_fields), fd_only, describe_only,
             len(fallback_objs)))
+    info['skipped_unconfirmed_fields'] = sorted(
+        '%s.%s' % (o, f) for o, fs in describe_not_fd.items() for f in fs)
+    info['skipped_person_mirrors'] = sorted('Account.%s' % f for f in mirrors)
+    info['skipped_not_picklist_field_objects'] = sorted(not_fp_pick)
+    if mirrors:
+        _log('Person Account mirrors not granted on Account: %d field(s)'
+             % len(mirrors))
+    if not_fp_pick:
+        _log('%d object(s) not in the FieldPermissions picklist: no new '
+             'fieldPermissions' % len(not_fp_pick))
     if fd_failed_chunks:
         _log('FieldDefinition: %d chunk(s) failed' % fd_failed_chunks)
     if fallback_objs:
@@ -969,6 +1108,23 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8, info=None):
                  if str(f.get('name', '')).startswith('Permissions')]
         restrictive = sorted(p for p in perms if is_restrictive_permission(p))
         perms = [p for p in perms if not is_restrictive_permission(p)]
+        if license_name:
+            pfields = ['Permissions' + p for p in perms]
+            proven, perr = proven_user_permissions(sf, org, license_name,
+                                                   pfields)
+            if proven is None:
+                _log('userPermission license proof unavailable: %s' % perr)
+                info['incomplete'].append(
+                    'userPermissions not proven for the license (%s): all '
+                    'non-restrictive permissions granted' % perr)
+            else:
+                unproven = sorted(p for p in perms if p not in proven)
+                info['skipped_unproven'] = unproven
+                info['license_name'] = license_name
+                perms = [p for p in perms if p in proven]
+                _log('userPermissions proven for license %s: %d '
+                     '(%d not proven, skipped)'
+                     % (license_name, len(perms), len(unproven)))
         info['skipped_restrictive'] = sorted(
             set(info['skipped_restrictive']) | set(restrictive))
         _add('userPermissions', perms)
@@ -1074,6 +1230,7 @@ def grant_missing(profile_path, universe, ignore=None, object_caps=None,
     synthesized_objs = set()
     skipped_restrictive = set(info.get('skipped_restrictive') or ())
     standard_skipped = 0
+    std_objs_skipped = set(info.get('standard_objects_skipped') or ())
     existing_rt_objs = {k.split('.', 1)[0]
                         for k in existing.get('recordTypeVisibilities', ())}
     for section in _SECTION_TAIL_ORDER:
@@ -1090,6 +1247,10 @@ def grant_missing(profile_path, universe, ignore=None, object_caps=None,
                 if standard_profile:
                     standard_skipped += 1
                     continue
+            elif (section == 'objectPermissions' and standard_profile
+                    and '__' not in name):
+                std_objs_skipped.add(name)
+                continue
             flags = None
             if section == 'objectPermissions' and object_caps:
                 flags = object_flags(object_caps.get(name))
@@ -1114,6 +1275,7 @@ def grant_missing(profile_path, universe, ignore=None, object_caps=None,
 
     info['skipped_restrictive'] = sorted(skipped_restrictive)
     info['standard_skipped_grants'] = standard_skipped
+    info['standard_objects_skipped'] = sorted(std_objs_skipped)
 
     if not pending:
         rt_defaults, app = _ensure_profile_defaults(root)
@@ -1223,7 +1385,7 @@ def revert_sections(path, original_path, sections):
 
 
 def plan_heal(component_failures, sf=None, org=None, profile_path=None,
-              blocked=None):
+              blocked=None, groups=None):
     """Classify raw deploy component failures into a heal plan (dict):
 
     * ``hard`` - ``(section, child, mode, member)`` removals for entries that
@@ -1242,11 +1404,15 @@ def plan_heal(component_failures, sf=None, org=None, profile_path=None,
     ``sf``/``org``/``profile_path`` enable the label -> API-name mapping (the
     deploy names permissions by LABEL) and the reported line number lookup.
     ``blocked`` is the set of userPermissions the heal already dropped, never
-    re-added as a prerequisite (prevents add/drop cycles)."""
+    re-added as a prerequisite (prevents add/drop cycles). ``groups`` maps a
+    group name to a set of derived / unproven fieldPermissions members
+    (``Obj.Field``): when one member is rejected the WHOLE group is dropped
+    in the same round (``plan['group_drops']`` lists the group names)."""
     blocked = blocked or set()
+    groups = groups or {}
     plan = {'hard': set(), 'soft': set(), 'lower': set(), 'enable': set(),
             'fix_default_app': False, 'parse_errors': [], 'unmapped': [],
-            'revert_sections': set()}
+            'revert_sections': set(), 'group_drops': []}
     labels = None
 
     def _labels():
@@ -1290,6 +1456,22 @@ def plan_heal(component_failures, sf=None, org=None, profile_path=None,
                 plan['soft'].add(('userPermissions', 'name', 'exact', api))
             else:
                 plan['unmapped'].append(problem)
+            continue
+        m = _INVALID_FIELD_PERM_RE.search(problem)
+        if m:
+            fld = m.group(2).strip().rstrip('.')
+            plan['hard'].add(('fieldPermissions', 'field', 'exact', fld))
+            for gname, members in sorted(groups.items()):
+                if fld in members:
+                    for g in sorted(members):
+                        plan['hard'].add(('fieldPermissions', 'field',
+                                          'exact', g))
+                    plan['group_drops'].append(gname)
+            continue
+        m = _LICENSE_PERM_RE.search(problem)
+        if m:
+            plan['hard'].add(('userPermissions', 'name', 'exact',
+                              m.group(1)))
             continue
         m = None
         for pat in _EXTRA_PROBLEM_RES:
@@ -1615,6 +1797,33 @@ def write_onniscent_wic(path, flipped, granted, dropped, normalized,
                   '  (permissions that restrict or force; never turned ON, '
                   'existing value untouched)']
         lines += ['  %s' % n for n in extra['skipped_restrictive']]
+    for key, title, note in (
+            ('standard_objects_skipped',
+             'SKIPPED (standard objects on a standard profile)',
+             'Metadata API: editing standard objects on standard profiles is '
+             'disabled (API 50.0+)'),
+            ('skipped_not_picklist_objects',
+             'SKIPPED (object not in the ObjectPermissions picklist)',
+             'not granted: the platform does not accept them'),
+            ('skipped_not_picklist_field_objects',
+             'SKIPPED (object not in the FieldPermissions picklist)',
+             'no new fieldPermissions granted'),
+            ('skipped_unconfirmed_fields',
+             'SKIPPED (field not confirmed by FieldDefinition)',
+             'permissionable per describe only (e.g. compound components)'),
+            ('skipped_person_mirrors',
+             'SKIPPED (Person Account mirror on Account)',
+             'field-level security lives on the Contact field'),
+            ('skipped_unproven',
+             'SKIPPED (not proven for the license)',
+             'userPermissions no profile of license %s carries'
+             % extra.get('license_name'))):
+        vals = extra.get(key) or []
+        if vals:
+            lines += ['', '%s: %d' % (title, len(vals)), '  (%s)' % note]
+            lines += ['  %s' % n for n in vals[:200]]
+            if len(vals) > 200:
+                lines.append('  ... (%d more)' % (len(vals) - 200))
     if extra.get('reverted'):
         lines += ['', 'REVERTED (parse error): %d section(s) put back to the '
                   'original state' % len(extra['reverted'])]

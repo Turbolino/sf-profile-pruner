@@ -5,6 +5,32 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.8] - 2026-12-06
+
+### Fixed
+
+- **`--onniscent` universe is right a priori** (every rejected entry used to
+  cost one ~20 s dry-run round):
+  - objects: new grants are intersected with the `ObjectPermissions.SobjectType`
+    restricted picklist (excludes CDC `*ChangeEvent` and other objects the
+    platform does not accept); entries already in the profile are never removed;
+  - fields: granted only when the describe (`permissionable`) AND
+    FieldDefinition agree (compound address components such as
+    `Account.PersonOtherState` were describe-only); Person Account mirrors on
+    Account (`Person*`, `*__pc`) are excluded by a data rule (Contact describe)
+    with a name fallback; entities outside the `FieldPermissions.SobjectType`
+    picklist get no new fields;
+  - userPermissions on custom / from-scratch profiles: only permissions active
+    on a profile-owned PermissionSet of the same user license are granted
+    (`SKIPPED (not proven for the license)` in the WIC);
+  - standard profiles: objectPermissions of standard objects are neither
+    flipped nor granted (Metadata API: disabled from API 50.0).
+- **Heal**: maps `Invalid field permission field name X field X.Y` (drops the
+  field) and `The user license doesn't allow the permission: X` (drops it); a
+  rejected field of a derived / unconfirmed group drops the whole group in the
+  same round.
+- A failing oracle describe/SOQL is reported as INCOMPLETE and falls back to
+  the previous behavior.
 ## [2.24.7] - 2026-12-05
 
 ### Fixed

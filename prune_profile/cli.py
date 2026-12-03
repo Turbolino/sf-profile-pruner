@@ -1659,7 +1659,12 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped,
             _fail('the dry-run reports the same failures as a previous '
                   'round: no progress (%d failure(s))' % len(sig[0]))
         seen.add(sig)
-        plan = plan_heal(cf, sf, org, path, blocked)
+        plan = plan_heal(cf, sf, org, path, blocked,
+                         groups=heal_info.get('groups'))
+        for gname in plan.get('group_drops') or ():
+            logger.log('  WARNING: a rejected field belongs to the derived/'
+                       'unproven group %r: dropping the whole group in this '
+                       'round' % gname)
         if plan['parse_errors']:
             _fail('the deploy could not parse the profile: %s'
                   % plan['parse_errors'][0][:200])
@@ -1825,6 +1830,7 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
                                  % meta_filename('Profile', dest_profile_name))
     with open(original_copy, 'wb') as _f:
         _f.write(xml)
+    xml_original_bytes = xml
 
     # 1. flip ON every existing permission entry (--ignore excluded).
     # A retrieved profile with <custom>false</custom> is a STANDARD profile.
@@ -1841,19 +1847,25 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
                    'be granted (only existing ones are flipped).')
     info = {'object_caps': {}, 'skipped_restrictive': [],
             'excluded_objects': [], 'incomplete': []}
+    # userPermissions are granted only when proven for the profile's license
+    # (standard profiles never get new userPermissions).
+    build_license = None
+    if not standard_profile:
+        build_license = (license_name if created_from_scratch
+                         else metadata_license(original_copy))
     # The universe (describe-derived object capabilities) is built BEFORE the
     # flip so existing objectPermissions are not set to flags the object
     # cannot carry.
     try:
         universe = build_universe(sf, dest_org, args.api_version, logger=logger,
                                   io_threads=args.io_threads_number,
-                                  info=info)
+                                  info=info, license_name=build_license)
     except RuntimeError as e:
         print('ERROR: %s' % e)
         sys.exit(2)
     xml, flipped, already_on = flip_profile_on(
         original_copy, ignore=ignore, object_caps=info.get('object_caps'),
-        info=info)
+        info=info, standard_profile=standard_profile)
     work_dir = os.path.join(out_dir, '.work')
     os.makedirs(work_dir, exist_ok=True)
     flipped_path = os.path.join(work_dir, 'onniscent-flipped-%s'
@@ -1909,6 +1921,17 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     # 5. targeted heal + final validation.
     dropped = []
     heal_info = {}
+    orig_fields = set()
+    for _el in etree.fromstring(xml_original_bytes):
+        if _el.tag.endswith('}fieldPermissions'):
+            orig_fields.add((_el.findtext('{*}field') or '').strip())
+    groups = {
+        'person-account mirrors': set(info.get('skipped_person_mirrors', []))
+        - orig_fields,
+        'fields not confirmed by FieldDefinition': set(
+            info.get('skipped_unconfirmed_fields', [])) - orig_fields,
+    }
+    heal_info['groups'] = {k: v for k, v in groups.items() if v}
     heal_error = None
     try:
         final_path = _onniscent_heal(sf, args, full_path, dest_profile_name,
@@ -1928,6 +1951,16 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
         'reverted': sorted(heal_info.get('reverted', set())),
         'lowered': heal_info.get('lowered', 0),
         'excluded_objects': info.get('excluded_objects', []),
+        'standard_objects_skipped': info.get('standard_objects_skipped', []),
+        'skipped_not_picklist_objects': info.get(
+            'skipped_not_picklist_objects', []),
+        'skipped_unconfirmed_fields': info.get('skipped_unconfirmed_fields',
+                                               []),
+        'skipped_person_mirrors': info.get('skipped_person_mirrors', []),
+        'skipped_not_picklist_field_objects': info.get(
+            'skipped_not_picklist_field_objects', []),
+        'skipped_unproven': info.get('skipped_unproven', []),
+        'license_name': info.get('license_name'),
         'incomplete': list(info.get('incomplete', [])),
     }
     if heal_error is not None:

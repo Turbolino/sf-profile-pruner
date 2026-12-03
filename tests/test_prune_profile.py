@@ -4332,6 +4332,150 @@ class TestOnniscent(unittest.TestCase):
         self.assertIsNone(err)
         self.assertGreaterEqual(len(hi['restored']), n + 2)
 
+    def test_person_mirror_rule_is_data_based_then_name_based(self):
+        from prune_profile import repair as rp
+        acc = {'PersonEmail', 'PersonMailingAddress', 'Plan__pc', 'Own__pc',
+               'PersonContactId', 'IsPersonAccount', 'Name', 'Note__c'}
+        con = {'Email', 'MailingAddress', 'Plan__c'}
+        self.assertEqual(rp.person_mirror_fields(acc, con),
+                         {'PersonEmail', 'PersonMailingAddress', 'Plan__pc'})
+        self.assertEqual(
+            rp.person_mirror_fields(acc, None),
+            {'PersonEmail', 'PersonMailingAddress', 'Plan__pc', 'Own__pc'})
+
+    def test_proven_user_permissions_by_license(self):
+        from prune_profile import repair as rp
+        calls = []
+
+        def fake_soql(sf, org, q):
+            calls.append(q)
+            return [{'PermissionsA': True, 'PermissionsB': False},
+                    {'PermissionsA': False, 'PermissionsB': False,
+                     'PermissionsC': True}], None
+        with mock.patch('prune_profile.repair.soql_query', fake_soql):
+            proven, err = rp.proven_user_permissions(
+                'sf', 'o', 'Lic', ['PermissionsA', 'PermissionsB',
+                                   'PermissionsC'], block=2)
+        self.assertEqual(proven, {'A', 'C'})
+        self.assertEqual(len(calls), 2)
+        self.assertIn("UserLicense.Name = 'Lic'", calls[0])
+        with mock.patch('prune_profile.repair.soql_query',
+                        return_value=(None, 'boom')):
+            proven, err = rp.proven_user_permissions('sf', 'o', 'L',
+                                                     ['PermissionsA'])
+        self.assertIsNone(proven)
+        self.assertEqual(err, 'boom')
+
+    def test_standard_profile_skips_standard_objects(self):
+        from prune_profile import repair as rp
+        xml = self._profile(
+            '<objectPermissions><object>Account</object>'
+            '<allowRead>true</allowRead></objectPermissions>\n'
+            '<objectPermissions><object>Thing__c</object>'
+            '<allowRead>false</allowRead></objectPermissions>')
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, xml)
+            info = {}
+            out, flipped, _a = rp.flip_profile_on(
+                p, info=info, standard_profile=True)
+            r = pp.etree.fromstring(out)
+            ns = '{%s}' % self.NS
+            by = {e.findtext(ns + 'object'): e for e in r}
+            self.assertEqual(by['Thing__c'].findtext(ns + 'allowRead'),
+                             'true')
+            self.assertEqual(by['Account'].findtext(ns + 'allowEdit'), None)
+            self.assertEqual(info['standard_objects_skipped'], ['Account'])
+            gi = {}
+            write_text(p, xml)
+            out, granted, _s, _d = rp.grant_missing(
+                p, {'objectPermissions': ['Account', 'Other', 'New__c']},
+                standard_profile=True, info=gi)
+            self.assertEqual(granted, {'objectPermissions': 1})
+            self.assertEqual(gi['standard_objects_skipped'], ['Other'])
+
+    def test_plan_heal_invalid_field_and_license_with_group_drop(self):
+        from prune_profile import repair as rp
+        cf = [{'problem': 'Invalid field permission field name Account '
+                          'field Account.PersonOtherState'},
+              {'problem': "The user license doesn't allow the permission: "
+                          "SomeLicPerm"}]
+        groups = {'mirrors': {'Account.PersonOtherState',
+                              'Account.PersonTitle'}}
+        plan = rp.plan_heal(cf, groups=groups)
+        for f in ('Account.PersonOtherState', 'Account.PersonTitle'):
+            self.assertIn(('fieldPermissions', 'field', 'exact', f),
+                          plan['hard'])
+        self.assertIn(('userPermissions', 'name', 'exact', 'SomeLicPerm'),
+                      plan['hard'])
+        self.assertEqual(plan['group_drops'], ['mirrors'])
+        self.assertFalse(plan['unmapped'])
+        plan = rp.plan_heal([{'problem': 'Invalid field permission field '
+                                         'name: Case field: Case.Zed'}])
+        self.assertIn(('fieldPermissions', 'field', 'exact', 'Case.Zed'),
+                      plan['hard'])
+
+    def test_build_universe_uses_oracles(self):
+        def fld(name, perm=True, custom=False):
+            return {'name': name, 'permissionable': perm, 'custom': custom}
+
+        descs = {
+            'Account': {'fields': [
+                fld('Name'), fld('PersonContactId', False), fld('PersonEmail'),
+                fld('Lonely'), fld('ShippingState')]},
+            'Contact': {'fields': [fld('Email')]},
+            'Hidden__c': {'fields': [fld('X__c')]},
+        }
+        pick = {'ObjectPermissions': {'Account', 'Contact'},
+                'FieldPermissions': {'Account', 'Contact'}}
+
+        def fake_describe(sf, org, name):
+            if name == 'PermissionSet':
+                return {'fields': [{'name': 'PermissionsProven'},
+                                   {'name': 'PermissionsOther'}]}, None
+            vals = [{'value': v, 'active': True} for v in pick[name]]
+            return {'fields': [{'name': 'SobjectType',
+                                'picklistValues': vals}]}, None
+
+        def fake_tooling(sf, org, q):
+            return [{'QualifiedApiName': n,
+                     'EntityDefinition': {'QualifiedApiName': 'Account'}}
+                    for n in ('Name', 'PersonEmail', 'PersonContactId')] + [
+                {'QualifiedApiName': 'Email',
+                 'EntityDefinition': {'QualifiedApiName': 'Contact'}}], None
+
+        stats = {'batches_ok': 1, 'batches_failed': 0, 'singles': 0}
+        with mock.patch('prune_profile.repair.list_metadata',
+                        return_value=(None, 'skip')), \
+                mock.patch('prune_profile.repair._sobject_list',
+                           return_value=(['Account', 'Contact', 'Hidden__c'],
+                                         None)), \
+                mock.patch('prune_profile.repair._classify_objects',
+                           return_value=([('Account', False, None),
+                                          ('Contact', False, None),
+                                          ('Hidden__c', False, None)], None)), \
+                mock.patch('prune_profile.repair._describe_many',
+                           return_value=(descs, stats)), \
+                mock.patch('prune_profile.repair.describe_object',
+                           fake_describe), \
+                mock.patch('prune_profile.repair.tooling_query',
+                           fake_tooling), \
+                mock.patch('prune_profile.repair.soql_query',
+                           return_value=([{'PermissionsProven': True}],
+                                         None)):
+            info = {}
+            uni = build_universe('sf', 'o', '60.0', info=info,
+                                 license_name='Lic')
+        self.assertEqual(uni['objectPermissions'], ['Account', 'Contact'])
+        self.assertEqual(info['skipped_not_picklist_objects'], ['Hidden__c'])
+        # describe AND FieldDefinition; mirrors and describe-only excluded
+        self.assertEqual(uni['fieldPermissions'],
+                         ['Account.Name', 'Contact.Email'])
+        self.assertIn('Account.Lonely', info['skipped_unconfirmed_fields'])
+        self.assertIn('Account.PersonEmail', info['skipped_person_mirrors'])
+        self.assertEqual(uni['userPermissions'], ['Proven'])
+        self.assertEqual(info['skipped_unproven'], ['Other'])
+
 
 class TestSfErrors(unittest.TestCase):
     """sf JSON error envelopes are flattened into clear messages, and a
