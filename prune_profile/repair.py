@@ -18,6 +18,7 @@ a default record type fails with "No default record type specified").
 """
 
 import concurrent.futures
+import functools
 import re
 from copy import deepcopy
 
@@ -46,7 +47,7 @@ _ON_VALUES = {
     'agentAccesses': {'enabled': 'true'},
     'genComputingSummaryDefAccesses': {'enabled': 'true'},
     'userPermissions': {'enabled': 'true'},
-    'categoryGroupVisibilities': {'visibility': 'VISIBLE'},
+    'categoryGroupVisibilities': {'visibility': 'ALL'},
     'objectPermissions': {
         'allowRead': 'true', 'allowCreate': 'true', 'allowEdit': 'true',
         'allowDelete': 'true', 'viewAllRecords': 'true',
@@ -60,8 +61,7 @@ _ON_VALUES = {
 # listMetadata type -> Profile section. Types not listable in the current
 # org (AgentDefinition / GenComputingSummaryDefinition raise INVALID_TYPE)
 # are skipped silently: no grants, existing entries still flipped.
-_LIST_UNIVERSE = {
-    'ApexClass': 'classAccesses',
+_LIST_UNIVERSE = {    'ApexClass': 'classAccesses',
     'ApexPage': 'pageAccesses',
     'Flow': 'flowAccesses',
     'CustomApplication': 'applicationVisibilities',
@@ -110,6 +110,41 @@ _EXTRA_PROBLEM_RES = [
     re.compile(r'Unknown user permission:\s*(\S+)'),
     re.compile(r'You cannot deploy to a required field:\s*(\S+)'),
 ]
+_STANDARD_PROFILE_RES = re.compile(
+    r'You may not modify the permission (.+?) while editing a Standard '
+    r'Profile')
+
+
+@functools.lru_cache(maxsize=4)
+def _user_permission_label_map(sf, org):
+    """{label: api_name} of every userPermission, from the PermissionSet
+    describe (the same schema used for the grant universe). Empty when the
+    describe is unavailable."""
+    desc, _derr = describe_object(sf, org, 'PermissionSet')
+    if desc is None:
+        return {}
+    out = {}
+    for f in desc.get('fields', []):
+        name = str(f.get('name', ''))
+        if name.startswith('Permissions'):
+            out[str(f.get('label', '')).strip()] = name[11:]
+    return out
+
+
+def _user_permission_at_line(profile_path, line):
+    """The userPermissions member whose XML element starts at `line` in
+    `profile_path`, or None."""
+    try:
+        root = etree.parse(profile_path).getroot()
+    except Exception:
+        return None
+    for el in root:
+        if el.tag != M + 'userPermissions':
+            continue
+        if getattr(el, 'sourceline', None) == line:
+            name = (el.findtext(M + 'name') or '').strip()
+            return name or None
+    return None
 
 
 def _parallel_map(callables, io_threads):
@@ -236,6 +271,72 @@ def _classify_objects(sf, org, names, io_threads):
     return out, None
 
 
+def _tl_tooling(sf, org, table, field, where=''):
+    """Tooling-API fallback oracle: every `field` of `table` in the org."""
+    recs, err = tooling_query(sf, org, 'SELECT %s FROM %s%s' % (field, table, where))
+    if recs is None:
+        return None, err
+    return [str(r.get(field)) for r in recs if r.get(field)], None
+
+
+def _tl_recordtype_fallback(sf, org):
+    """Standard-SOQL fallback oracle for RecordType (listMetadata does not
+    list person-account record types, so this is only a fallback)."""
+    recs, err = soql_query(
+        sf, org, 'SELECT SobjectType, DeveloperName FROM RecordType')
+    if recs is None:
+        return None, err
+    names = []
+    for r in recs:
+        sobj = r.get('SobjectType') or r.get('SObjectType')
+        dev = r.get('DeveloperName')
+        if sobj and dev:
+            names.append('%s.%s' % (sobj, dev))
+    return names, None
+
+
+def _tl_agent_fallback(sf, org):
+    """Agent fallback oracle: this org's describeMetadata has no
+    AgentDefinition, its Agentforce agents live under AiAgentDefinition."""
+    return list_metadata(sf, org, 'AiAgentDefinition')
+
+
+# listMetadata type -> fallback oracle(s) tried IN ORDER when listMetadata
+# fails. Every fallback name still passes through the authoritative deploy
+# dry-run, so a wrong guess is dropped by the heal instead of polluting the
+# deliverable.
+_LIST_FALLBACKS = {
+    'ApexClass': lambda sf, org: _tl_tooling(sf, org, 'ApexClass', 'Name'),
+    'ApexPage': lambda sf, org: _tl_tooling(sf, org, 'ApexPage', 'Name'),
+    'Flow': lambda sf, org: _tl_tooling(
+        sf, org, 'FlowDefinition', 'DeveloperName',
+        ' WHERE ActiveVersionId != null'),
+    'CustomPermission': lambda sf, org: _tl_tooling(
+        sf, org, 'CustomPermission', 'DeveloperName'),
+    'RecordType': _tl_recordtype_fallback,
+    'AgentDefinition': _tl_agent_fallback,
+}
+
+
+@functools.lru_cache(maxsize=4)
+def _org_metadata_types(sf, org):
+    """The set of metadata type XML names the org's describeMetadata exposes
+    (``sf org list metadata-types``), or None when unavailable. Used to tell
+    a genuine 'type not supported by this org' apart from a listMetadata
+    failure."""
+    cmd = [sf, 'org', 'list', 'metadata-types', '--target-org', org, '--json']
+    res, err = _run_sf(cmd, sf, 'list metadata-types')
+    if err:
+        return None
+    result = res.get('result')
+    if not isinstance(result, dict):
+        return None
+    objs = result.get('metadataObjects')
+    if not isinstance(objs, list):
+        return None
+    return {str(m.get('xmlName')) for m in objs if m.get('xmlName')}
+
+
 def build_universe(sf, org, api_version, logger=None, io_threads=8):
     """Enumerate the org into a ``{section: [member, ...]}`` grant universe
     for a Profile. Read-only and best-effort per section: a failing oracle
@@ -263,11 +364,32 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8):
     # ---------- listMetadata types (parallel) ----------
     def _list_type(mdn):
         names, err = list_metadata(sf, org, mdn)
-        if names is None:
-            _log('listMetadata %s skipped: %s' % (mdn, err or 'unknown error'))
-            return None
-        _log('%s: %d component(s)' % (mdn, len(names)))
-        return names
+        if names is not None:
+            _log('%s: %d component(s)' % (mdn, len(names)))
+            return names
+        fb = _LIST_FALLBACKS.get(mdn)
+        if fb is not None:
+            fb_names, fb_err = fb(sf, org)
+            if fb_names is not None:
+                _log('listMetadata %s failed (%s) - fallback oracle: %d '
+                     'component(s)' % (mdn, err or 'unknown error',
+                                       len(fb_names)))
+                return fb_names
+            _log('listMetadata %s failed (%s) - fallback oracle failed '
+                 'too: %s' % (mdn, err or 'unknown error',
+                              fb_err or 'unknown error'))
+        supported = _org_metadata_types(sf, org)
+        if supported is None:
+            note = 'org describeMetadata unavailable'
+        elif mdn in supported:
+            note = 'type IS in the org describeMetadata '
+            note += '- unexpected listMetadata failure'
+        else:
+            note = 'type NOT in the org describeMetadata '
+            note += '(this org does not support it)'
+        _log('listMetadata %s skipped: %s - %s'
+             % (mdn, err or 'unknown error', note))
+        return None
 
     jobs = [mdn for mdn in _LIST_UNIVERSE
             if mdn not in MIN_API or version_ge(api_version, MIN_API[mdn])]
@@ -429,11 +551,65 @@ def build_universe(sf, org, api_version, logger=None, io_threads=8):
     return {section: sorted(names) for section, names in universe.items()}
 
 
+def _ensure_profile_defaults(root):
+    """Post-grant deployability pass, in place:
+
+    * every object whose recordTypeVisibilities have at least one visible
+      entry but NO default gets ``default=true`` on the first visible entry
+      (sorted by record type) - a Profile deploy rejects visible record
+      types without a default;
+    * the profile gets ``default=true`` on its first application (sorted)
+      when no application is the default - a Profile deploy requires one.
+
+    Existing defaults are never touched. Returns ``(rt_defaults, app)`` where
+    ``app`` is the synthesized default application (or None).
+    """
+    rt_defaults = 0
+    by_obj = {}
+    for el in root:
+        if el.tag != M + 'recordTypeVisibilities':
+            continue
+        rt = (el.findtext(M + 'recordType') or '').strip()
+        if '.' not in rt:
+            continue
+        by_obj.setdefault(rt.split('.', 1)[0], []).append(el)
+    for obj, els in by_obj.items():
+        if any((e.findtext(M + 'default') or '').strip() == 'true' for e in els):
+            continue
+        visible = sorted(
+            (e for e in els
+             if (e.findtext(M + 'visible') or '').strip() == 'true'),
+            key=lambda e: (e.findtext(M + 'recordType') or '').strip())
+        if not visible:
+            continue
+        d = visible[0].find(M + 'default')
+        if d is None:
+            d = etree.SubElement(visible[0], M + 'default')
+        d.text = 'true'
+        rt_defaults += 1
+
+    app = None
+    apps = [el for el in root if el.tag == M + 'applicationVisibilities']
+    if apps and not any(
+            (e.findtext(M + 'default') or '').strip() == 'true' for e in apps):
+        first = sorted(apps,
+                       key=lambda e: (e.findtext(M + 'application') or '')
+                       .strip())[0]
+        d = first.find(M + 'default')
+        if d is None:
+            d = etree.SubElement(first, M + 'default')
+        d.text = 'true'
+        app = (first.findtext(M + 'application') or '').strip()
+    return rt_defaults, app
+
+
 def grant_missing(profile_path, universe, ignore=None):
     """Append a full-access entry for every universe element the profile does
-    not declare. Returns ``(xml_bytes, granted_by_section, synthesized)``
-    where ``synthesized`` is the number of default record types created for
-    objects that had no recordTypeVisibilities entry at all."""
+    not declare. Returns ``(xml_bytes, granted_by_section, synthesized,
+    defaults)`` where ``synthesized`` is the number of default record types
+    created for objects that had no recordTypeVisibilities entry at all, and
+    ``defaults`` is ``{'rt_defaults': n, 'default_app': name_or_None}`` from
+    the post-grant deployability pass."""
     root = etree.parse(profile_path).getroot()
     existing = {}
     last_index = {}
@@ -478,7 +654,9 @@ def grant_missing(profile_path, universe, ignore=None):
             pending[section] = adds
 
     if not pending:
-        return tostring_xml(root), {}, 0
+        rt_defaults, app = _ensure_profile_defaults(root)
+        return (tostring_xml(root), {}, 0,
+                {'rt_defaults': rt_defaults, 'default_app': app})
 
     counts = {s: len(v) for s, v in pending.items()}
     new_root = etree.Element(root.tag, nsmap=root.nsmap)
@@ -496,14 +674,24 @@ def grant_missing(profile_path, universe, ignore=None):
         for on_el in pending[section]:
             new_root.append(on_el)
     etree.indent(new_root, space='    ')
-    return tostring_xml(new_root), counts, synthesized
+    rt_defaults, app = _ensure_profile_defaults(new_root)
+    return (tostring_xml(new_root), counts, synthesized,
+            {'rt_defaults': rt_defaults, 'default_app': app})
 
 
-def entry_removals_from_failures(component_failures):
+def entry_removals_from_failures(component_failures, sf=None, org=None,
+                                 profile_path=None):
     """Map raw deploy component failures to ``(section, child, mode, member)``
     removals, reusing the prune machinery's ``resolve_error`` oracle plus the
     unknown-user-permission and required-field patterns. Returns a set of
-    4-tuples; empty when no failure is entry-level."""
+    4-tuples; empty when no failure is entry-level.
+
+    ``sf``/``org``/``profile_path`` enable the standard-profile permission
+    lock pattern: the deploy error names the permission by LABEL ("You may
+    not modify the permission <label> while editing a Standard Profile"), so
+    the label is mapped to its API name through the PermissionSet describe
+    (or, failing that, through the reported line number in
+    ``profile_path``). Without them the pattern is skipped."""
     out = set()
     for f in component_failures:
         problem = str((f or {}).get('problem', '') or '')
@@ -511,6 +699,19 @@ def entry_removals_from_failures(component_failures):
         if rr:
             typ, member = rr
         else:
+            m = _STANDARD_PROFILE_RES.search(problem)
+            if m:
+                label = m.group(1).strip()
+                api = None
+                if sf and org:
+                    api = _user_permission_label_map(sf, org).get(label)
+                if not api and profile_path:
+                    line = (f or {}).get('lineNumber')
+                    if isinstance(line, int) and line > 0:
+                        api = _user_permission_at_line(profile_path, line)
+                if api:
+                    out.add(('userPermissions', 'name', 'exact', api))
+                continue
             m = None
             for pat in _EXTRA_PROBLEM_RES:
                 m = pat.search(problem)
@@ -572,14 +773,16 @@ def strip_flagged_entries(path, removals):
 
 def write_onniscent_wic(path, flipped, granted, dropped, normalized,
                         already_on, synthesized, dest_env,
-                        created_from_scratch=False):
+                        created_from_scratch=False, rt_defaults=0,
+                        default_app=None):
     """Write the onniscent what-is-changed report: FLIPPED (turned ON),
     GRANTED (added ON), DROPPED (rejected by the deploy, removed),
     NORMALIZED (read-only fields rewritten to editable=false), ALREADY ON
     and SYNTHESIZED DEFAULTS. Per-section counts for the first two, full
     member list for the dropped ones. ``created_from_scratch`` marks a run
-    whose destination profile did not exist (the deploy creates it). Returns
-    the path."""
+    whose destination profile did not exist (the deploy creates it).
+    ``rt_defaults``/``default_app`` record the deployability defaults added
+    by the grant pass. Returns the path."""
     total_flipped = sum(flipped.values())
     total_granted = sum(granted.values())
     lines = [
@@ -627,6 +830,15 @@ def write_onniscent_wic(path, flipped, granted, dropped, normalized,
         lines.append('SYNTHESIZED DEFAULTS: %d' % synthesized)
         lines.append('  (first granted record type per object with no existing')
         lines.append('  entry, so the Profile stays deployable)')
+    if rt_defaults:
+        lines.append('')
+        lines.append('DEFAULT RECORD TYPES ADDED: %d' % rt_defaults)
+        lines.append('  (objects whose record types became visible with no')
+        lines.append('  default; the first visible record type was chosen)')
+    if default_app:
+        lines.append('')
+        lines.append('DEFAULT APP SET: %s' % default_app)
+        lines.append('  (the profile had no default application)')
     lines.append('')
     with open(path, 'w', encoding='utf-8') as f:
         f.write('\n'.join(lines).rstrip() + '\n')

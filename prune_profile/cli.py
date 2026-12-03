@@ -1616,7 +1616,7 @@ def _onniscent_heal(sf, args, path, profile_name, org, out_dir, logger, dropped)
         if validation == 'clean':
             logger.log('  OK: repaired profile dry-run clean')
             return current
-        removals = entry_removals_from_failures(cf)
+        removals = entry_removals_from_failures(cf, sf, org, current)
         if not removals:
             break
         n = strip_flagged_entries(current, removals)
@@ -1762,14 +1762,21 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     except RuntimeError as e:
         print('ERROR: %s' % e)
         sys.exit(2)
-    xml, granted, synthesized = grant_missing(flipped_path, universe,
-                                              ignore=ignore)
+    xml, granted, synthesized, defaults = grant_missing(flipped_path, universe,
+                                                        ignore=ignore)
     full_path = os.path.join(work_dir, 'onniscent-full-%s'
                              % meta_filename('Profile', dest_profile_name))
     with open(full_path, 'wb') as _f:
         _f.write(xml)
-    logger.log('  OK: %d element(s) granted (%d default record type(s) synthesized).'
-               % (sum(granted.values()), synthesized))
+    logger.log('  OK: %d element(s) granted (%d default record type(s) '
+               'synthesized).' % (sum(granted.values()), synthesized))
+    if defaults.get('rt_defaults'):
+        logger.log('  OK: %d default record type(s) set on objects whose '
+                   'record types became visible with no default.'
+                   % defaults['rt_defaults'])
+    if defaults.get('default_app'):
+        logger.log('  OK: default application set to %r (the profile had none).'
+                   % defaults['default_app'])
 
     # 3. read-only normalization (default on; --avoid-normalize-ro skips).
     normalized = 0
@@ -1803,7 +1810,9 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     wic_path = write_onniscent_wic(
         os.path.join(merge_dir, 'what-is-changed.txt'),
         flipped, granted, dropped, normalized, already_on, synthesized,
-        dest_org, created_from_scratch=created_from_scratch)
+        dest_org, created_from_scratch=created_from_scratch,
+        rt_defaults=defaults.get('rt_defaults', 0),
+        default_app=defaults.get('default_app'))
     logger.log('  OK: what-is-changed written: %s' % _rel(out_dir, wic_path))
 
     # 7. optional deploy (only on explicit request, Y/N unless --sure).

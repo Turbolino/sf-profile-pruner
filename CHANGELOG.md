@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.4] - 2026-12-03
+
+### Fixed
+
+- **`--onniscent` category-group visibility now uses the valid Profile enum**:
+  `categoryGroupVisibilities` was turned ON with `VISIBLE` (a parse error:
+  the Profile enum is `ALL`/`NONE`), which made the first final dry-run fail
+  with an unmappable parse error and sent every run into the full self-heal
+  (and an ABORT there). The ON value is now `ALL`.
+- **Deployability defaults are now synthesized when missing**: a Profile
+  created from scratch got 53 visible applications and no default (deploy
+  rejected), and objects whose record types all became visible with no
+  default failed with "No default record type specified". After the grant,
+  the first visible record type per object gets `default=true` and the first
+  application gets `default=true` when none existed. Existing defaults are
+  never touched; the WIC reports both.
+- **Standard-profile permission locks are healed**: "You may not modify the
+  permission X while editing a Standard Profile" is now mapped (label -> API
+  name via the PermissionSet describe, or the reported line number) and the
+  locked userPermission is dropped by the targeted heal.
+- **Cross-chunk dependency false failure**: when a "depends on
+  permission(s)" repair targets an entry that lives in another chunk, it is
+  treated as a chunking artifact (skipped) instead of "no progress" failing
+  the whole self-heal.
+
+### Added
+
+- **Fallback oracles for `listMetadata` failures**: when listMetadata cannot
+  enumerate a type, `--onniscent` now tries alternative oracles instead of
+  skipping silently: ApexClass/ApexPage (Tooling), Flow (Tooling
+  FlowDefinition active versions), CustomPermission (Tooling), RecordType
+  (standard SOQL), AgentDefinition (this org's agents live under
+  `AiAgentDefinition`). Every fallback name still passes through the
+  authoritative deploy dry-run. When no oracle exists the skip is now
+  EVIDENCED: the org's describeMetadata is checked once and the log says
+  whether the type is unsupported by the org or listMetadata failed
+  unexpectedly.
+
 ## [2.24.3] - 2026-12-02
 
 ### Fixed

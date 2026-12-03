@@ -403,6 +403,14 @@ def process_section(tid, block, chunk_id, state, board, sf, org, poll_interval,
             if 'depends on permission(s):' in problem:
                 obj = _dependency_target(problem)
                 if obj and not _dependency_granted_in_state(state, obj):
+                    # The depended-on entry is not granted anywhere, so the
+                    # chunk-local repair removes it - but when it lives in
+                    # ANOTHER chunk there is nothing to remove here: a
+                    # chunking artifact, not a failure.
+                    if not remove_from_list(list(elements), block, obj)[1]:
+                        logger.log('[T%d][%s] dependency (cross-chunk), '
+                                   'skipped: %s' % (tid, block, problem))
+                        continue
                     # genuine: keep the dependent objectPermission ON.
                     typ = 'CustomObject' if not is_standard_api_name(obj) else 'StandardObject'
                     removals.append((typ, obj, problem))

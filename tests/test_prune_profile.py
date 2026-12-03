@@ -3781,7 +3781,7 @@ class TestOnniscent(unittest.TestCase):
             write_text(p, self._profile(
                 '<recordTypeVisibilities><recordType>Account.Business</recordType>'
                 '<default>true</default><visible>true</visible></recordTypeVisibilities>'))
-            xml, granted, synth = pp.grant_missing(
+            xml, granted, synth, defaults = pp.grant_missing(
                 p, {'classAccesses': ['B_cls'],
                     'recordTypeVisibilities': ['Account.Business',
                                                'Case.NewRT', 'Case.OtherRT']})
@@ -3797,6 +3797,108 @@ class TestOnniscent(unittest.TestCase):
         self.assertEqual(rts['Case.NewRT'].findtext('{%s}visible' % self.NS), 'true')
         self.assertEqual(synth, 1)
         self.assertEqual(granted, {'classAccesses': 1, 'recordTypeVisibilities': 2})
+        self.assertEqual(defaults, {'rt_defaults': 0, 'default_app': None})
+
+    def test_grant_category_group_on_value_is_ALL(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(''))
+            xml, _granted, _synth, _defaults = pp.grant_missing(
+                p, {'categoryGroupVisibilities': ['FAQ_Test_LI']})
+        r = pp.etree.fromstring(xml)
+        vis = r.findtext('{%s}categoryGroupVisibilities/{%s}visibility' % (self.NS, self.NS))
+        self.assertEqual(vis, 'ALL')
+
+    def test_grant_sets_default_app_when_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(''))
+            xml, _granted, _synth, defaults = pp.grant_missing(
+                p, {'applicationVisibilities': ['Zapp', 'App']})
+        r = pp.etree.fromstring(xml)
+        apps = [e for e in r if e.tag == '{%s}applicationVisibilities' % self.NS]
+        names = {e.findtext('{%s}application' % self.NS) for e in apps}
+        self.assertEqual(names, {'App', 'Zapp'})
+        defaulted = [e.findtext('{%s}application' % self.NS) for e in apps
+                     if e.findtext('{%s}default' % self.NS) == 'true']
+        self.assertEqual(defaulted, ['App'])
+        self.assertEqual(defaults['default_app'], 'App')
+
+    def test_grant_sets_rt_default_when_visible_without_default(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(
+                '<recordTypeVisibilities><recordType>Obj.rt1</recordType>'
+                '<visible>true</visible></recordTypeVisibilities>'))
+            xml, _granted, _synth, defaults = pp.grant_missing(
+                p, {'recordTypeVisibilities': ['Obj.rt2']})
+        r = pp.etree.fromstring(xml)
+        rts = {e.findtext('{%s}recordType' % self.NS): e
+               for e in r if e.tag == '{%s}recordTypeVisibilities' % self.NS}
+        self.assertEqual(rts['Obj.rt1'].findtext('{%s}default' % self.NS), 'true')
+        self.assertIsNone(rts['Obj.rt2'].find('{%s}default' % self.NS))
+        self.assertEqual(defaults['rt_defaults'], 1)
+
+    def test_grant_keeps_existing_defaults(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, self._profile(
+                '<applicationVisibilities><application>Sales</application>'
+                '<default>true</default><visible>true</visible></applicationVisibilities>'
+                '<recordTypeVisibilities><recordType>Obj.rt1</recordType>'
+                '<default>true</default><visible>true</visible></recordTypeVisibilities>'))
+            xml, _granted, _synth, defaults = pp.grant_missing(
+                p, {'applicationVisibilities': ['Sales', 'Service'],
+                    'recordTypeVisibilities': ['Obj.rt1', 'Obj.rt2']})
+        r = pp.etree.fromstring(xml)
+        apps = [e for e in r if e.tag == '{%s}applicationVisibilities' % self.NS]
+        self.assertEqual([e.findtext('{%s}default' % self.NS) for e in apps
+                          if e.findtext('{%s}default' % self.NS)], ['true'])
+        rts = [e for e in r if e.tag == '{%s}recordTypeVisibilities' % self.NS]
+        self.assertEqual([e.findtext('{%s}default' % self.NS) for e in rts
+                          if e.findtext('{%s}default' % self.NS)], ['true'])
+        self.assertEqual(defaults, {'rt_defaults': 0, 'default_app': None})
+
+    def test_standard_profile_permission_pattern_by_label(self):
+        cf = [{'problem': 'You may not modify the permission Replenishment '
+                         'while editing a Standard Profile'}]
+        with mock.patch('prune_profile.repair._user_permission_label_map',
+                        return_value={'Replenishment': 'Replenishment'}):
+            removals = pp.entry_removals_from_failures(cf, 'sf', 'devorg')
+        self.assertIn(('userPermissions', 'name', 'exact', 'Replenishment'),
+                      removals)
+
+    def test_standard_profile_permission_pattern_by_line(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = os.path.join(d, 'p.xml')
+            write_text(p, '<?xml version="1.0" encoding="UTF-8"?>\n'
+                          '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
+                          '    <userPermissions><name>TerritoryOperations</name>'
+                          '<enabled>true</enabled></userPermissions>\n'
+                          '</Profile>\n')
+            cf = [{'problem': 'You may not modify the permission Territory '
+                             'Operations while editing a Standard Profile',
+                   'lineNumber': 3}]
+            removals = pp.entry_removals_from_failures(cf, None, None, p)
+        self.assertIn(('userPermissions', 'name', 'exact',
+                       'TerritoryOperations'), removals)
+
+    def test_fallback_oracles(self):
+        with mock.patch('prune_profile.repair.tooling_query',
+                        return_value=([{'Name': 'A_cls'}, {'Name': ''}], None)):
+            names, err = pp.repair._tl_tooling('sf', 'devorg', 'ApexClass',
+                                               'Name')
+        self.assertEqual((names, err), (['A_cls'], None))
+        with mock.patch('prune_profile.repair.list_metadata',
+                        return_value=(['Copilot_for_Salesforce'], None)):
+            names, err = pp.repair._tl_agent_fallback('sf', 'devorg')
+        self.assertEqual((names, err), (['Copilot_for_Salesforce'], None))
+        with mock.patch('prune_profile.repair._run_sf',
+                        return_value=({'status': 0, 'result': {'metadataObjects': [
+                            {'xmlName': 'CustomApplication'},
+                            {'xmlName': 'AiAgentDefinition'}]}}, None)):
+            self.assertEqual(pp.repair._org_metadata_types('sf', 'devorg'),
+                             {'CustomApplication', 'AiAgentDefinition'})
 
     def test_entry_removals_from_failures(self):
         cf = [
