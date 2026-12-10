@@ -22,3 +22,6 @@ ORIGINAL_*
 Thumbs.db
 .idea/
 .vscode/
+
+# Private local documentation (never commit)
+docs/

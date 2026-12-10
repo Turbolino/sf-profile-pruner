@@ -14,11 +14,16 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import prune_profile as pp  # noqa: E402
 from prune_profile.cli import (_check_for_update, _clamp_batch_size,
                               _connecting_user_license, _empty_profile_xml,
-                              _load_align_state, _repair_mangled_argv,
+                              _extract_deploy_problems,
+                              _heal_from_deploy_failures, _load_align_state,
+                              _repair_mangled_argv,
                               _reconfigure_output_encoding,
-                              _resume_alignment, _validate_profile_dry_run)  # noqa: E402
+                              _resume_alignment,
+                              _validate_profile_dry_run)  # noqa: E402
 from prune_profile.retrieve import profile_json_to_xml  # noqa: E402
 from prune_profile.repair import _sobject_list, build_universe  # noqa: E402
+from prune_profile.sfcli import (is_transient_row_lock,  # noqa: E402
+                                 parse_sf_version)
 
 SYNTH = ('<?xml version="1.0" encoding="UTF-8"?>\n'
          '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
@@ -4589,6 +4594,105 @@ class TestSfErrors(unittest.TestCase):
                 build_universe('sf', 'devorg', '999.0', logger=None)
         self.assertIn('sobject boom', str(ctx.exception))
         self.assertIn('aborted', str(ctx.exception))
+
+
+
+
+class TestTransientRowLock(unittest.TestCase):
+
+    def _res(self, error_message, number_component_errors=0, success=False):
+        return {'result': {'success': success,
+                           'errorMessage': error_message,
+                           'numberComponentErrors': number_component_errors}}
+
+    def test_lock_with_zero_component_errors_is_transient(self):
+        self.assertTrue(is_transient_row_lock(
+            self._res('UNABLE_TO_LOCK_ROW: unable to obtain exclusive '
+                      'access to this record')))
+
+    def test_lock_with_component_errors_is_not_transient(self):
+        self.assertFalse(is_transient_row_lock(
+            self._res('UNABLE_TO_LOCK_ROW: x', number_component_errors=2)))
+
+    def test_other_failures_are_not_transient(self):
+        self.assertFalse(is_transient_row_lock(
+            self._res('no CustomField named X found')))
+        self.assertFalse(is_transient_row_lock(
+            self._res('UNABLE_TO_LOCK_ROW: x', success=True)))
+        self.assertFalse(is_transient_row_lock({'status': 'Failed'}))
+        self.assertFalse(is_transient_row_lock(None))
+
+
+class TestSfCliVersion(unittest.TestCase):
+
+    def test_parses_modern_cli_output(self):
+        self.assertEqual(
+            parse_sf_version('@salesforce/cli/2.156.8 win32-x64 node-v22.11.0'),
+            (2, 156, 8))
+
+    def test_rejects_legacy_sfdx_output(self):
+        self.assertIsNone(
+            parse_sf_version('sfdx-cli/7.200.0 win32-x64 node-v18.15.0'))
+
+    def test_rejects_garbage(self):
+        self.assertIsNone(parse_sf_version(''))
+        self.assertIsNone(parse_sf_version('command not found'))
+
+
+class TestDeployHeal(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.profile = os.path.join(self.tmp, 'HealMe.profile-meta.xml')
+        write_text(self.profile, (
+            '<?xml version="1.0" encoding="UTF-8"?>\n'
+            '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
+            '    <fieldPermissions><field>SampleObj__c.RequiredFld__c</field>'
+            '<editable>true</editable><readable>true</readable>'
+            '</fieldPermissions>\n'
+            '    <fieldPermissions><field>Keep__c.KeepFld__c</field>'
+            '<editable>true</editable><readable>true</readable>'
+            '</fieldPermissions>\n'
+            '</Profile>\n'
+        ))
+        self.missing_log = os.path.join(self.tmp, 'missing_log.txt')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _detail(self, problems):
+        return 'deploy failed: %s' % json.dumps({
+            'status': 'Failed', 'message': None, 'errorMessage': None,
+            'numberComponentErrors': 1, 'componentFailures': problems,
+        })
+
+    def test_removes_mapped_failure_and_logs_it(self):
+        detail = self._detail(
+            ['In field: field - no CustomField named '
+             'SampleObj__c.RequiredFld__c found'])
+        removed, unmappable = _heal_from_deploy_failures(
+            self.profile, self.missing_log, detail)
+        self.assertEqual(removed, 1)
+        self.assertEqual(unmappable, [])
+        text = read_text(self.profile)
+        self.assertNotIn('SampleObj__c.RequiredFld__c', text)
+        self.assertIn('Keep__c.KeepFld__c', text)
+        self.assertIn('1|CustomField|SampleObj__c.RequiredFld__c|deploy-heal',
+                      read_text(self.missing_log))
+
+    def test_unmappable_failures_are_left_for_the_prune(self):
+        detail = self._detail(['some other failure'])
+        removed, unmappable = _heal_from_deploy_failures(
+            self.profile, self.missing_log, detail)
+        self.assertEqual(removed, 0)
+        self.assertEqual(unmappable, ['some other failure'])
+
+    def test_extract_problems_parses_and_degrades(self):
+        self.assertEqual(
+            _extract_deploy_problems(self._detail(['p1', 'p2'])), ['p1', 'p2'])
+        self.assertEqual(_extract_deploy_problems('stopped by user'), [])
+        self.assertEqual(_extract_deploy_problems('deploy failed: {bad json'), [])
+        self.assertEqual(_extract_deploy_problems(None), [])
 
 
 if __name__ == '__main__':

@@ -6,6 +6,7 @@ import functools
 import json
 import os
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -601,37 +602,123 @@ def poll_deploy(sf, job_id, org, poll_interval, job_timeout, logger, cwd=None,
         job_id, job_timeout, last_status or '?')
 
 
+# A deploy validation can fail with UNABLE_TO_LOCK_ROW while ANOTHER metadata
+# job (deploy/retrieve) holds a row lock in the org. When NO component error is
+# reported (numberComponentErrors == 0) the lock is transient: retry the
+# validation with backoff instead of hard-failing the section. A lock WITH
+# component errors is a real failure and is never retried.
+_LOCK_BACKOFF_S = (2, 4, 8, 16, 30)
+LOCK_RETRY_COUNT = len(_LOCK_BACKOFF_S)
+
+# Baseline Salesforce CLI version for which profile validation results have
+# been verified. Older CLIs can pass invalid Profile references ("In field:
+# field - no CustomField named X found") that newer CLIs reject, silently
+# producing deliverables that fail the real deploy.
+MIN_SF_CLI_VERSION = (2, 156, 0)
+
+_SF_VERSION_RE = re.compile(r'@salesforce/cli/(\d+)\.(\d+)\.(\d+)')
+
+
+def is_transient_row_lock(res):
+    """True when a polled deploy result failed ONLY with a transient
+    UNABLE_TO_LOCK_ROW (no component errors)."""
+    if not isinstance(res, dict):
+        return False
+    result = res.get('result', {})
+    if not isinstance(result, dict) or result.get('success') is True:
+        return False
+    return ('UNABLE_TO_LOCK_ROW' in (result.get('errorMessage') or '').upper()
+            and result.get('numberComponentErrors') == 0)
+
+
+def parse_sf_version(text):
+    """Parse `sf --version` output into (major, minor, patch), or None."""
+    m = _SF_VERSION_RE.search(text or '')
+    if not m:
+        return None
+    return tuple(int(g) for g in m.groups())
+
+
+def sf_cli_version(sf):
+    """Return the Salesforce CLI version as (major, minor, patch), or None."""
+    try:
+        proc = subprocess.run([sf, '--version'], capture_output=True, timeout=30)
+    except Exception:
+        return None
+    return parse_sf_version(decode_bytes(proc.stdout or b''))
+
+
+def _log_lock_retry(logger, attempt, delay, res):
+    if logger is None:
+        return
+    result = res.get('result', {}) if isinstance(res, dict) else {}
+    logger.log('  WARNING: transient row lock (attempt %d/%d, retrying in %ds): %s'
+               % (attempt + 1, LOCK_RETRY_COUNT, delay,
+                  (result.get('errorMessage') or 'UNABLE_TO_LOCK_ROW')[:120]))
+
+
 def dry_run(sf, manifest_path, org, poll_interval, job_timeout, logger, cwd=None,
             on_status=None, control=None):
-    """Start an async dry-run and poll to completion. Returns (result_dict_or_None, error)."""
-    job_id, err = start_deploy(sf, manifest_path, org, dry_run=True, cwd=cwd,
+    """Start an async dry-run and poll to completion. Returns
+    (result_dict_or_None, error).
+
+    A validation that failed ONLY with a transient UNABLE_TO_LOCK_ROW (no
+    component errors) is retried with backoff: the row lock belongs to a
+    concurrent metadata job in the org, not to the profile itself.
+    """
+    for attempt in range(LOCK_RETRY_COUNT + 1):
+        job_id, err = start_deploy(sf, manifest_path, org, dry_run=True, cwd=cwd,
+                                   control=control)
+        if err:
+            return None, err
+        res, err = poll_deploy(sf, job_id, org, poll_interval, job_timeout,
+                               logger, cwd=cwd, on_status=on_status,
                                control=control)
-    if err:
-        return None, err
-    return poll_deploy(sf, job_id, org, poll_interval, job_timeout, logger,
-                       cwd=cwd, on_status=on_status, control=control)
+        if res is None or not is_transient_row_lock(res) or attempt >= LOCK_RETRY_COUNT:
+            return res, err
+        delay = _LOCK_BACKOFF_S[attempt]
+        _log_lock_retry(logger, attempt, delay, res)
+        time.sleep(delay)
+    return None, 'transient row lock did not clear after %d attempts' % LOCK_RETRY_COUNT
 
 
 def deploy(sf, manifest_path, org, poll_interval, job_timeout, logger, cwd=None,
            on_status=None, control=None):
-    """Real async deploy. Returns (ok, detail)."""
-    job_id, err = start_deploy(sf, manifest_path, org, dry_run=False, cwd=cwd,
+    """Real async deploy. Returns (ok, detail).
+
+    Shares the transient-lock retry of :func:`dry_run`. On failure the detail
+    also carries the component failure problems, so the deploy-driven heal can
+    map them onto profile entries.
+    """
+    for attempt in range(LOCK_RETRY_COUNT + 1):
+        job_id, err = start_deploy(sf, manifest_path, org, dry_run=False, cwd=cwd,
+                                   control=control)
+        if err:
+            return False, err
+        res, err = poll_deploy(sf, job_id, org, poll_interval, job_timeout,
+                               logger, cwd=cwd, on_status=on_status,
                                control=control)
-    if err:
-        return False, err
-    res, err = poll_deploy(sf, job_id, org, poll_interval, job_timeout, logger,
-                           cwd=cwd, on_status=on_status, control=control)
-    if res is None:
-        return False, err or 'unparseable deploy output'
+        if res is None:
+            return False, err or 'unparseable deploy output'
+        if not is_transient_row_lock(res) or attempt >= LOCK_RETRY_COUNT:
+            break
+        delay = _LOCK_BACKOFF_S[attempt]
+        _log_lock_retry(logger, attempt, delay, res)
+        time.sleep(delay)
     result = res.get('result', {})
     if result.get('success') is True:
         return True, 'deployed successfully'
+    details = result.get('details', {}) if isinstance(result, dict) else {}
+    problems = [str(f.get('problem', '')).strip()
+                for f in (details.get('componentFailures') or [])
+                if isinstance(f, dict) and f.get('problem')]
     return False, 'deploy failed: %s' % json.dumps({
         'status': res.get('status'),
         'message': result.get('message'),
         'errorMessage': result.get('errorMessage'),
         'numberComponentErrors': result.get('numberComponentErrors'),
-    })[:800]
+        'componentFailures': problems[:100],
+    })[:2000]
 
 
 def _candidate_dirs():

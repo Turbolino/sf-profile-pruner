@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.9] - 2026-12-10
+
+### Fixed
+
+- **Transient row locks no longer fail a section**: a dry-run / deploy that
+  fails with `UNABLE_TO_LOCK_ROW` and zero component errors (a concurrent
+  metadata job holds a row lock) is retried with backoff (5 attempts,
+  2/4/8/16/30 s) instead of hard-failing the section and aborting the run.
+- **Salesforce CLI version check**: setup prints the `sf` version and warns
+  when it is older than the validated baseline (2.156.0) - older CLIs can pass
+  invalid Profile references during validation (`"In field: field - no
+  CustomField named X found"`) and silently produce deliverables that fail the
+  real deploy.
+- **Deploy-driven heal** (`--deploy-on-success`): the deploy failure detail now
+  carries the component failure problems; every failure that maps onto a
+  profile entry removes that entry from the deliverable and the deploy is
+  retried, before falling back to a full prune round. The real deploy is
+  authoritative when the dry-run oracle is blind.
+
 ## [2.24.8] - 2026-12-06
 
 ### Fixed

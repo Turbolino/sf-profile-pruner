@@ -40,6 +40,7 @@ from .constants import (
     APP_NAME,
     AUTHOR_NOTE,
     BANNER,
+    BLOCK_MAP,
     COPYLEFT,
     DEFAULT_BATCH_SIZE,
     DEFAULT_IO_THREADS,
@@ -80,12 +81,15 @@ from .repair import (ONNISCENT_MAX_HEAL_ROUNDS,
                      standard_restore_rules, strip_flagged_entries,
                      write_onniscent_wic)
 from .retrieve import retrieve_profiles
-from .sfcli import (deploy, describe_object, dry_run, field_data_types,
-                    find_sf, list_metadata, org_api_version, org_username,
-                    set_deploy_start_interval, soql_query, standard_entities)
+from .sfcli import (MIN_SF_CLI_VERSION, deploy, describe_object, dry_run,
+                    field_data_types, find_sf, list_metadata,
+                    org_api_version, org_username,
+                    set_deploy_start_interval, sf_cli_version, soql_query,
+                    standard_entities)
 from .stage import prune_stage
-from .xmlio import (detect_metadata_type, load_log_entries, normalize_xml_declaration,
-                    parse_ignore_package, read_report_summary, tostring_xml,
+from .xmlio import (apply_removals_batch, detect_metadata_type, load_log_entries,
+                    normalize_xml_declaration, parse_ignore_package,
+                    read_report_summary, resolve_error, tostring_xml,
                     write_package_xml, write_sfdx_project)
 
 
@@ -710,6 +714,56 @@ def _deploy_profile(sf, org, profile_path, profile_name, api_version,
     finally:
         shutil.rmtree(proj, ignore_errors=True)
 
+def _extract_deploy_problems(detail):
+    """The component failure problems embedded in a deploy failure detail
+    string, or an empty list (start-up errors, unparseable details)."""
+    prefix = 'deploy failed: '
+    if not detail or not detail.startswith(prefix):
+        return []
+    try:
+        payload = json.loads(detail[len(prefix):])
+    except ValueError:
+        return []
+    return [str(p) for p in (payload.get('componentFailures') or []) if p]
+
+
+def _heal_from_deploy_failures(deliverable_path, missing_log, detail, logger=None):
+    """Map REAL deploy failures onto profile entries and remove them from the
+    deliverable. The real deploy is authoritative when the dry-run oracle is
+    blind (e.g. an older Salesforce CLI that passes invalid references).
+    Returns (removed_count, unmappable_problems); removed_count > 0 means the
+    deliverable changed and the deploy can be retried."""
+    problems = _extract_deploy_problems(detail)
+    if not problems:
+        return 0, []
+    removals = []
+    unmappable = []
+    for problem in problems:
+        rr = resolve_error(problem)
+        if rr is None:
+            unmappable.append(problem)
+        elif rr not in removals:
+            removals.append(rr)
+    if not removals:
+        return 0, unmappable
+    batch = []
+    logged = []
+    for typ, member in removals:
+        candidates = BLOCK_MAP.get(typ)
+        if not candidates:
+            unmappable.append('%s %s (no removal rule)' % (typ, member))
+            continue
+        batch.append((member, candidates))
+        logged.append((typ, member))
+    if not batch:
+        return 0, unmappable
+    removed = apply_removals_batch(deliverable_path, batch)
+    with open(missing_log, 'a', encoding='utf-8', newline='') as f:
+        for typ, member in logged:
+            f.write('1|%s|%s|deploy-heal\n' % (typ, member))
+            if logger is not None:
+                logger.log('  deploy-heal: removed %s %s' % (typ, member))
+    return removed, unmappable
 
 def _write_and_report_manual_ops(manual_ops, out_dir, profile_name, logger, quiet,
                                  mdtype='Profile'):
@@ -2449,6 +2503,25 @@ def _main():
     logger.file_log('sf          : %s' % sf)
     logger.log('  OK: Salesforce CLI ready')
 
+    # The per-section validations are only as trustworthy as the CLI that
+    # runs them: a too-old `sf` can silently pass invalid Profile
+    # references (the deploy fails later, or the CI deploy fails on another
+    # machine). Warn, never block: --deploy-on-success now heals from the
+    # real deploy errors.
+    sf_version = sf_cli_version(sf)
+    if sf_version is None:
+        logger.log('  WARNING: could not determine the Salesforce CLI '
+                   'version; profile validation results may be unreliable.')
+    else:
+        logger.log('  sf version  : %d.%d.%d' % sf_version)
+        if sf_version < MIN_SF_CLI_VERSION:
+            logger.log('  WARNING: Salesforce CLI %d.%d.%d is older than '
+                       'the validated baseline %d.%d.%d.'
+                       % (sf_version + MIN_SF_CLI_VERSION))
+            logger.log('           Older CLIs can pass invalid Profile '
+                       'references ("no CustomField named X found"); '
+                       'update with `sf update`.')
+
     # Informational, non-blocking upgrade notice (stderr so it never disturbs
     # the stdout progress/board; skipped silently on any network failure).
     logger.log('  - checking for a newer sf-profile-pruner version...')
@@ -2664,6 +2737,7 @@ def _main():
     report_result = result          # stats of the last prune round that did real work
     result_state = report_result['outcome']
     deploy_detail = ''
+    healed_total = 0
 
     if do_deploy and result_state == 'SUCCESS':
         import hashlib
@@ -2693,6 +2767,35 @@ def _main():
                 break
 
             deploy_detail = detail
+            # The real deploy is authoritative when the dry-run oracle is
+            # blind: remove every entry the deploy failure maps onto a
+            # profile reference and retry, BEFORE falling back to a full
+            # prune round.
+            healed, unmappable = _heal_from_deploy_failures(
+                deliverable_path, os.path.join(src_out, 'missing_log.txt'),
+                detail, logger)
+            if healed:
+                healed_total += healed
+                logger.log('Deploy failed (round %d); %d mappable reference(s) '
+                           'removed from the deliverable, retrying the deploy.'
+                           % (round_no, healed))
+                if unmappable:
+                    logger.log('  %d unmappable failure(s) left for the prune: %s'
+                               % (len(unmappable), '; '.join(unmappable)[:300]))
+                new_sig = _sig(deliverable_path)
+                if new_sig == prev_sig:
+                    result_state = 'DEPLOY_FAILED'
+                    logger.log('Deploy-heal reported removals but the deliverable '
+                               'did not change; giving up (no progress).')
+                    break
+                prev_sig = new_sig
+                round_no += 1
+                if round_no > args.max_iter:
+                    result_state = 'DEPLOY_FAILED'
+                    logger.log('Deploy retry did not converge within %d rounds.' % args.max_iter)
+                    break
+                continue
+
             logger.log('Deploy failed (round %d); re-running the prune...' % round_no)
             result = prune_stage(
                 sf=sf,
@@ -2749,7 +2852,7 @@ def _main():
     logger.log('OUTCOME: %s' % result_state)
     if report_result.get('reason'):
         logger.log('REASON: %s' % report_result['reason'])
-    logger.log('METADATA REMOVED (total): %d' % report_result['total_removed'])
+    logger.log('METADATA REMOVED (total): %d' % (report_result['total_removed'] + healed_total))
     logger.log('TIME: %.1fs' % report_result['elapsed'])
     if report_result.get('final_detail'):
         logger.log('FINAL DRY-RUN: %s' % report_result['final_detail'])
