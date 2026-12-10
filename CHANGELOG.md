@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.10] - 2026-12-10
+
+### Changed
+
+- **Banner policy**: the startup banner (logo/version/disclaimer) now prints
+  only for the bare `sfpp` invocation and for `sfpp -h`/`--help`; every real
+  run keeps a clean, script-friendly stdout (details stay in the run log).
+- **Help and README**: added a quick flag reference (`-so -sp -do -dp -od -tn
+  -bs -pp`), documented `--onniscent` (help examples, README section and
+  options table), and the help mode picker now lists `--onniscent`.
+
 ## [2.24.9] - 2026-12-10
 
 ### Fixed

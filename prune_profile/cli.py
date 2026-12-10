@@ -125,6 +125,16 @@ _VALUE_FLAGS = {
 }
 
 EXAMPLES = '''\
+Quick flag reference:
+  -so <ORG>    source org (where the profile/permission set comes from)
+  -sp <NAME>   source Profile name (-sps for a PermissionSet)
+  -do <ORG>    destination org: validation target; deploy target with --deploy-on-success
+  -dp <NAME>   destination Profile name (rename or create; -dps for a PermissionSet)
+  -od <DIR>    output directory (default: the current directory)
+  -tn <N>      worker threads (1..64)         -bs <N>  entries per section chunk (0 = no chunking)
+  -pp <FILE>   feed a local .profile-meta.xml file instead of -so + -sp (via 1)
+Modes: plain prune (default) | --align-from-source | --diff | --onniscent
+
 Examples:
   # 1) CLEAN a profile file: remove references to metadata that does not exist
   #    in the destination org. Dry-run only - the org is never modified.
@@ -179,6 +189,12 @@ Examples:
   # 12) KEEP THE RAW editable FLAGS: pass --avoid-normalize-ro to inspect the
   #     profile exactly as retrieved, without the read-only rewrite.
   sfpp -so dev -sp "Sales Rep" -do prod -dp "Sales Rep" --avoid-normalize-ro -od ./out
+
+  # 13) ONNISCENT: grant FULL access to an existing destination Profile.
+  #     Flips ON every entry already present and adds ON everything the org
+  #     has (enumerated from the org). No source: -do + -dp only; creates
+  #     the profile if it does not exist. Add --deploy-on-success to deploy.
+  sfpp -do test -dp "Power User" --onniscent -od ./out
 '''
 
 
@@ -2079,6 +2095,31 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     sys.exit(0 if outcome == 'SUCCESS' else 1)
 
 
+def _want_banner(argv):
+    """The banner prints only for the bare `sfpp` invocation and for
+    `sfpp -h`/`--help`: a real run keeps a clean, script-friendly stdout
+    (all the details stay in the run log)."""
+    return (not argv) or any(a in ('-h', '--help') for a in argv)
+
+
+def _print_banner():
+    """The startup banner block: logo, version, author, disclaimer."""
+    print(BANNER, flush=True)
+    print('%s v%s' % (APP_NAME, __version__), flush=True)
+    print(AUTHOR_NOTE, flush=True)
+    print(DISCLAIMER, flush=True)
+    print(COPYLEFT, flush=True)
+    print('', flush=True)
+
+
+class _BannerHelpAction(argparse._HelpAction):
+    """`-h`/`--help`: print the banner above the argparse help."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        _print_banner()
+        super().__call__(parser, namespace, values, option_string)
+
+
 def _main():
     argv = sys.argv[1:]
     argv, repair_note = _repair_mangled_argv(argv)
@@ -2101,6 +2142,7 @@ def _main():
             '  deploy a profile/permission set without errors  ->  plain prune (default)\n'
             '  see the differences between two                ->  --diff\n'
             '  make the destination identical to the source    ->  --align-from-source\n'
+            '  grant full access on an existing profile        ->  --onniscent\n'
             '\n'
             'Plain prune only removes references that do not exist in the '
             'destination org; align also turns OFF destination-only permissions '
@@ -2108,7 +2150,10 @@ def _main():
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=EXAMPLES,
+        add_help=False,
     )
+    ap.add_argument('-h', '--help', action=_BannerHelpAction,
+                    help='show this help message and exit')
 
     g_input = ap.add_argument_group('input source')
     g_input.add_argument('-pp', '--profile-path', default=None,
@@ -2238,6 +2283,13 @@ def _main():
                             'algorithms and copyright.')
     g_act.add_argument('-V', '--version', action='version',
                        version='%s v%s - %s' % (APP_NAME, __version__, AUTHOR_NOTE))
+
+    if _want_banner(argv) and not argv:
+        # Bare `sfpp`: banner + help (argparse handles -h/--help itself,
+        # with the banner, through the custom help action).
+        _print_banner()
+        ap.print_help()
+        sys.exit(0)
 
     args = ap.parse_args()
 
@@ -2449,21 +2501,14 @@ def _main():
     # setup below (out_dir / logger / sf / API version), where the source profile
     # and destination org are known. See _run_alignment().
 
-    if not args.quiet:
-        print(BANNER, flush=True)
-        print('%s v%s' % (APP_NAME, __version__), flush=True)
-        print(AUTHOR_NOTE, flush=True)
-        print(DISCLAIMER, flush=True)
-        print(COPYLEFT, flush=True)
+    if not args.quiet and not args.avoid_normalize_ro and not args.diff:
+        print('NOTE: read-only normalization is ON. System read-only fields '
+              '(formula, roll-up summary, auto number, compound '
+              'Address/Location, and system read-only fields such as '
+              'ChatKey/AccountId) will be normalized to editable=false in '
+              'the output. Use --avoid-normalize-ro to keep the raw flags.',
+              flush=True)
         print('', flush=True)
-        if not args.avoid_normalize_ro and not args.diff:
-            print('NOTE: read-only normalization is ON. System read-only fields '
-                  '(formula, roll-up summary, auto number, compound '
-                  'Address/Location, and system read-only fields such as '
-                  'ChatKey/AccountId) will be normalized to editable=false in '
-                  'the output. Use --avoid-normalize-ro to keep the raw flags.',
-                  flush=True)
-            print('', flush=True)
 
     # ---------- names and mode ----------
     out_dir = os.path.abspath(args.out_dir or os.getcwd())

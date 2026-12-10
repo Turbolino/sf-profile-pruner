@@ -19,7 +19,8 @@ from prune_profile.cli import (_check_for_update, _clamp_batch_size,
                               _repair_mangled_argv,
                               _reconfigure_output_encoding,
                               _resume_alignment,
-                              _validate_profile_dry_run)  # noqa: E402
+                              _validate_profile_dry_run,
+                              _want_banner)  # noqa: E402
 from prune_profile.retrieve import profile_json_to_xml  # noqa: E402
 from prune_profile.repair import _sobject_list, build_universe  # noqa: E402
 from prune_profile.sfcli import (is_transient_row_lock,  # noqa: E402
@@ -4693,6 +4694,22 @@ class TestDeployHeal(unittest.TestCase):
         self.assertEqual(_extract_deploy_problems('stopped by user'), [])
         self.assertEqual(_extract_deploy_problems('deploy failed: {bad json'), [])
         self.assertEqual(_extract_deploy_problems(None), [])
+
+
+
+class TestBannerPolicy(unittest.TestCase):
+
+    def test_bare_invocation_shows_the_banner(self):
+        self.assertTrue(_want_banner([]))
+
+    def test_help_shows_the_banner(self):
+        self.assertTrue(_want_banner(['-h']))
+        self.assertTrue(_want_banner(['--help']))
+
+    def test_runs_and_version_show_no_banner(self):
+        self.assertFalse(_want_banner(['-so', 'dev', '-sp', 'Sales Rep',
+                                       '-do', 'prod', '-dp', 'Sales Rep']))
+        self.assertFalse(_want_banner(['-V']))
 
 
 if __name__ == '__main__':

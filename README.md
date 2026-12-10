@@ -50,6 +50,7 @@ sfpp -so dev -sp "Sales Rep" -do prod -dp "Sales Rep" --deploy-on-success --sure
 | deploy a profile/permission set without errors | plain prune (default) | a clean copy of the source — nothing merged, nothing turned off |
 | see the differences between two | `--diff` | read-only report, nothing changed |
 | make the destination identical to the source | `--align-from-source` | destination-only permissions OFF, source-only ON |
+| grant full access on an existing profile | `--onniscent` | every entry ON, every org element granted ON; deploy rejects are dropped |
 
 **Plain prune** only removes references that don't exist in the destination
 org, so the source deploys cleanly. **Align** goes further: it also turns OFF
@@ -110,6 +111,23 @@ one and strips them.
   You can then feed the retrieved file to via 1, or run via 2 with
   `-so == -do` and `-sp == -dp` to prune it.
 
+### Quick flag reference
+
+The flags you use in every command (`sfpp -h` shows the complete help):
+
+| Short | Long | What it is |
+| --- | --- | --- |
+| `-so` | `--src-org` | Source org: where the profile/permission set is retrieved from (via 2/3). |
+| `-sp` | `--src-profile` | Source Profile name to retrieve (`-sps`/`--src-permissionset` for a PermissionSet). |
+| `-do` | `--dest-org` | Destination org: validation target, and deploy target with `--deploy-on-success`. |
+| `-dp` | `--dest-profile` | Destination Profile name: rename it, or create it if missing (`-dps`/`--dest-permissionset` for a PermissionSet). |
+| `-od` | `--out-dir` | Where report/packages/logs are written (default: the current directory). |
+| `-pp` | `--profile-path` | Feed a local `.profile-meta.xml` file instead of `-so` + `-sp` (via 1). |
+| `-tn` | `--thread-number` | Parallel worker threads, `1`–`64` (default `16`). |
+| `-bs` | `--batch-size` | Entries per section chunk, `100`–`10000` (default `200`; `0` disables chunking). |
+
+Modes: **plain prune** (default) — **`--align-from-source`** — **`--diff`** — **`--onniscent`**.
+
 ### Plain prune vs align vs environment chains
 
 `--align-from-source` and the plain prune solve two **different** problems.
@@ -151,6 +169,35 @@ biggest, prod the smallest); prune against the one that is contained in all the
 others. The trade-off: permissions on dev-only components that do not exist in
 prod are dropped from the profile. That is exactly what "deployable everywhere"
 costs.
+
+### Full-access repair (`--onniscent`)
+
+`--onniscent` is the opposite direction of a prune: instead of removing
+dangling references, it brings the destination Profile to **full access**. It
+has **no source** — only `-do` + `-dp`:
+
+```bash
+sfpp -do test -dp "Power User" --onniscent -od ./out
+```
+
+What it does:
+
+- **flips ON** every permission entry already present in the profile;
+- **grants ON** every element the org has that the profile is missing
+  (enumerated from the org: metadata types, objects, fields, tabs, user
+  permissions, …);
+- entries the deploy rejects (license-mandated or invalid ones) are **dropped
+  and listed** in the what-is-changed report — the run still completes;
+- if the profile does not exist in the destination org, it is **created**;
+- `--ignore` keeps the listed entries untouched (no flip, no grant);
+- with `--diff` it becomes a read-only comparison between the current profile
+  and the computed full-access profile (no deliverable, no deploy).
+
+`--onniscent` works on **Profiles only** (`-dp`, not `-dps`) and is mutually
+exclusive with `--align-from-source`, `--new-ps-name` and
+`--force-license-mismatch`. Default application/record type assignments and
+layout/login sections are never touched. Add `--deploy-on-success --sure` to
+deploy the repaired profile.
 
 ### Read-only field normalization (`--avoid-normalize-ro`)
 
@@ -295,6 +342,7 @@ Options are grouped in the `-h` help.
 | `--sure` | Skip the Y/N confirmation of `--deploy-on-success`. No effect without it. |
 | `--align-from-source` | Align the destination profile to the source: turn OFF destination-only permissions. Runs automatically (no prompt); pre-align destination saved in the run folder. |
 | `--diff` | Compare source vs destination profile and write `diff/diff-report.txt` (+ JSON/XML data). Read-only: no prune, no dry-run, no deploy. |
+| `--onniscent` | Bring the destination Profile (`-do` + `-dp`) to FULL access: flip ON every entry present, grant ON everything the org has. No source. Deploy-rejected entries are dropped and listed. With `--diff` it becomes a read-only comparison. |
 | `--avoid-normalize-ro` | Skip the [read-only normalization](#read-only-field-normalization-avoid-normalize-ro). |
 | `--fresh` | Restart from the original, ignoring any previous state. |
 | `--quiet` | Suppress the progressive stdout output. |
