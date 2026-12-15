@@ -1846,8 +1846,79 @@ def write_what_is_changed(path, changes, dest_env):
     return path
 
 
+
+# ---------------------------------------------------------------------------
+# --only-true-entries: strip fully-OFF entries from a Profile deliverable.
+# ---------------------------------------------------------------------------
+
+# Sections EXCLUDED from the strip: omitting one of their entries is NOT
+# neutral in the destination org (it changes a default), so fully-OFF entries
+# are left in place and only reported. Sections in MERGE_TABLE but absent from
+# this map ARE stripped when fully OFF (omission there is a silent no-op).
+FALSE_STRIP_EXCLUDED = {
+    'applicationVisibilities': 'omission changes the app default visibility',
+    'recordTypeVisibilities': 'omission changes the default record type',
+    'tabVisibilities': 'omission reverts the tab to its default visibility',
+    'tabSettings': 'omission reverts the tab to its default setting',
+    'layoutAssignments': 'non-alignable section (no expressible off value)',
+    'loginFlows': 'non-alignable section (no expressible off value)',
+    'loginIpRanges': 'omission opens the profile to every IP range',
+    'loginHours': 'omission opens the profile to every hour',
+}
+
+
+def strip_false_entries(path):
+    """Remove every entry whose off-children are ALL set to their off value
+    (--only-true-entries). Returns ``(stripped, not_stripped)``:
+
+    - ``stripped``: ``{section: [member, ...]}`` entries REMOVED from the file;
+    - ``not_stripped``: ``{section: [member, ...]}`` fully-OFF entries LEFT IN
+      PLACE because omitting that section is not neutral (excluded sections).
+
+    Only entries whose off-children are ALL present and ALL off are removed: a
+    partially-granting entry (e.g. ``readable=true``) is a real grant and is
+    kept. Idempotent: a second run finds nothing to remove.
+    """
+    tree = etree.parse(path)
+    root = tree.getroot()
+    stripped = {}
+    not_stripped = {}
+
+    def _member(el, key_child):
+        ce = el.find(M + key_child)
+        return (ce.text or '').strip() if ce is not None else ''
+
+    def _all_off(el, off_map):
+        if not off_map:
+            return False
+        for child, off_val in off_map.items():
+            ce = el.find(M + child)
+            if ce is None or (ce.text or '').strip().lower() != str(off_val).lower():
+                return False
+        return True
+
+    for section, (key_child, off_map) in MERGE_TABLE.items():
+        els = list(root.iter(M + section))
+        if not els:
+            continue
+        excluded = section in FALSE_STRIP_EXCLUDED
+        for el in els:
+            member = _member(el, key_child)
+            if not member:
+                continue
+            if _all_off(el, off_map):
+                (not_stripped if excluded else stripped).setdefault(
+                    section, []).append(member)
+                if not excluded:
+                    el.getparent().remove(el)
+    if stripped:
+        write_xml(path, root)
+    return stripped, not_stripped
+
+
 def write_prune_what_is_changed(path, removed_by_type, manual_ops, dest_env,
-                                normalized=None, preserved=None):
+                                normalized=None, preserved=None,
+                                stripped_false=None, not_stripped_false=None):
     """Write the what-is-changed report for a plain prune (no merge): the
     dangling references removed from the profile, the read-only field
     ``editable`` flags normalized to ``false``, the destination-only entries
@@ -1859,9 +1930,13 @@ def write_prune_what_is_changed(path, removed_by_type, manual_ops, dest_env,
     :func:`normalized_field_changes`. ``preserved`` is the
     ``{section: [member, ...]}`` map from :func:`dest_only_members` (empty when
     nothing is kept from the destination).
+    ``stripped_false`` / ``not_stripped_false`` are the maps returned by
+    :func:`strip_false_entries` (empty when --only-true-entries is off).
     """
     normalized = normalized or []
     preserved = preserved or {}
+    stripped_false = stripped_false or {}
+    not_stripped_false = not_stripped_false or {}
     total_removed = sum(len(v) for v in removed_by_type.values())
     total_preserved = sum(len(v) for v in preserved.values())
     lines = [
@@ -1914,6 +1989,38 @@ def write_prune_what_is_changed(path, removed_by_type, manual_ops, dest_env,
             new = c['new'] or '(absent)'
             lines.append('  %-45s %s -> %s' % (c['field'], old, new))
         lines.append('')
+    total_stripped = sum(len(v) for v in stripped_false.values())
+    total_kept_off = sum(len(v) for v in not_stripped_false.values())
+    lines.append('STRIPPED (--only-true-entries, fully-OFF entries removed): %d'
+                 % total_stripped)
+    if stripped_false:
+        lines.append('')
+        lines.append('  These entries carried every value set to its "off" value')
+        lines.append('  and were REMOVED from the deliverable: the profile now')
+        lines.append('  only grants and never turns anything off explicitly.')
+        lines.append('  Omitting an entry in a Profile deploy leaves the')
+        lines.append('  destination org value untouched.')
+        lines.append('')
+        for section in sorted(stripped_false):
+            members = stripped_false[section]
+            lines.append('  %s: %d' % (section, len(members)))
+            for m in members:
+                lines.append('    - %s' % m)
+            lines.append('')
+    lines.append('KEPT DESPITE BEING OFF (--only-true-entries, omission not neutral): %d'
+                 % total_kept_off)
+    if not_stripped_false:
+        lines.append('')
+        lines.append('  These entries are fully OFF too, but omitting them would')
+        lines.append('  change a default in the destination org, so they are')
+        lines.append('  left in place.')
+        lines.append('')
+        for section in sorted(not_stripped_false):
+            members = not_stripped_false[section]
+            lines.append('  %s: %d' % (section, len(members)))
+            for m in members:
+                lines.append('    - %s' % m)
+            lines.append('')
     lines.append('MANUAL (non-alignable sections): %d' % len(manual_ops))
     if manual_ops:
         lines.append('')

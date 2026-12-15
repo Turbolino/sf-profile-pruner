@@ -199,6 +199,33 @@ exclusive with `--align-from-source`, `--new-ps-name` and
 layout/login sections are never touched. Add `--deploy-on-success --sure` to
 deploy the repaired profile.
 
+### Grant-only deliverable (`--only-true-entries`)
+
+By default a plain prune keeps every surviving entry with the source values -
+including explicit "off" entries (`enabled=false`, all object flags `false`,
+`readable=false` + `editable=false`, ...). `--only-true-entries` removes every
+entry whose values are ALL set to their off value, so the deliverable **only
+grants and never turns anything off explicitly**:
+
+```bash
+sfpp -so dev -sp "Sales Rep" -do prod -dp "Sales Rep" --only-true-entries -od ./out
+```
+
+- Omitting an entry in a Profile deploy leaves the destination org value
+  untouched, so a stripped entry means "don't revoke, don't change".
+- Entries that still grant something are kept (a field with `readable=true`
+  is a real grant even when `editable=false`).
+- Sections where omission would change a default - tabs, apps, record types,
+  login IP ranges / login hours - are NEVER stripped: fully-off entries there
+  are left in place and listed in `what-is-changed.txt`.
+- Profiles only: rejected with `--dest-permissionset` (on a PermissionSet
+  deploy, omitting an entry REVOKES it, so the strip would revoke real
+  permissions). Mutually exclusive with `--align-from-source` (which must be
+  able to write explicit OFF values), `--onniscent` and `--diff`.
+
+The report lists the removed entries under `STRIPPED (--only-true-entries...)`
+and the off entries left in place under `KEPT DESPITE BEING OFF (...)`.
+
 ### Read-only field normalization (`--avoid-normalize-ro`)
 
 Salesforce has two separate layers for a field's editability, combined with a
@@ -343,6 +370,7 @@ Options are grouped in the `-h` help.
 | `--align-from-source` | Align the destination profile to the source: turn OFF destination-only permissions. Runs automatically (no prompt); pre-align destination saved in the run folder. |
 | `--diff` | Compare source vs destination profile and write `diff/diff-report.txt` (+ JSON/XML data). Read-only: no prune, no dry-run, no deploy. |
 | `--onniscent` | Bring the destination Profile (`-do` + `-dp`) to FULL access: flip ON every entry present, grant ON everything the org has. No source. Deploy-rejected entries are dropped and listed. With `--diff` it becomes a read-only comparison. |
+| `--only-true-entries` | Keep only entries that grant something: every entry whose values are all "off" is removed from the deliverable (grant-only profile, never turns anything off explicitly). Profiles only. |
 | `--avoid-normalize-ro` | Skip the [read-only normalization](#read-only-field-normalization-avoid-normalize-ro). |
 | `--fresh` | Restart from the original, ignoring any previous state. |
 | `--quiet` | Suppress the progressive stdout output. |

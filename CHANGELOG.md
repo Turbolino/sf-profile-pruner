@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.11] - 2026-12-15
+
+### Added
+
+- **`--only-true-entries`**: the deliverable keeps only entries that grant
+  something - every entry whose values are ALL set to their "off" value
+  (`enabled=false`, all object flags `false`, `readable=false` +
+  `editable=false`, ...) is removed, so the profile only grants and never
+  turns anything off explicitly. Sections where omission would change a
+  default (tabs, apps, record types, login IP/hours) are never touched and
+  listed in `what-is-changed.txt`. Profiles only (rejected with
+  `--dest-permissionset`); mutually exclusive with `--align-from-source`,
+  `--onniscent` and `--diff`.
+
 ## [2.24.10] - 2026-12-10
 
 ### Changed

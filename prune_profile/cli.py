@@ -68,7 +68,7 @@ from .merge import (PROFILE_EXCLUSIVE_SECTIONS,
                     field_permissions_editable, field_permissions_names,
                     license_mismatch, merge_profiles, metadata_license,
                     normalize_profile_read_only, normalized_field_changes,
-                    removed_non_alignable,
+                    removed_non_alignable, strip_false_entries,
                     render_diff_report, render_diff_summary, write_diff_json,
                     write_diff_xml, write_manual_ops,
                     write_prune_what_is_changed, write_what_is_changed)
@@ -195,6 +195,12 @@ Examples:
   #     has (enumerated from the org). No source: -do + -dp only; creates
   #     the profile if it does not exist. Add --deploy-on-success to deploy.
   sfpp -do test -dp "Power User" --onniscent -od ./out
+
+  # 14) ONLY TRUE ENTRIES: remove every entry whose values are ALL "off"
+  #     (enabled=false, all object flags false, readable+editable=false,
+  #     ...): the deliverable only grants and never turns anything off
+  #     explicitly. Profiles only (rejected with -dps).
+  sfpp -so dev -sp "Sales Rep" -do prod -dp "Sales Rep" --only-true-entries -od ./out
 '''
 
 
@@ -819,9 +825,31 @@ def _write_and_report_manual_ops(manual_ops, out_dir, profile_name, logger, quie
     return path
 
 
+def _strip_false_deliverable(deliverable_path, logger):
+    """Apply --only-true-entries to the deliverable. Returns
+    ``(path, stripped, not_stripped)``: ``stripped`` is the
+    ``{section: [member]}`` map of entries REMOVED, ``not_stripped`` the
+    fully-OFF entries LEFT IN PLACE (excluded sections)."""
+    if not deliverable_path or not os.path.isfile(deliverable_path):
+        return deliverable_path, {}, {}
+    stripped, not_stripped = strip_false_entries(deliverable_path)
+    total = sum(len(v) for v in stripped.values())
+    if total:
+        logger.log('  --only-true-entries: removed %d explicit-OFF entry/ies.' % total)
+        for section in sorted(stripped):
+            for m in stripped[section]:
+                logger.log('    stripped %s: %s' % (section, m))
+    kept = sum(len(v) for v in not_stripped.values())
+    if kept:
+        logger.log('  --only-true-entries: %d fully-OFF entry/ies LEFT IN PLACE'
+                   ' (omission would change a default).' % kept)
+    return deliverable_path, stripped, not_stripped
+
+
 def _finalize_prune_output(sf, result, merge_dir, src_out, original_copy,
                            dest_profile_name, dest_org, logger, quiet,
-                           mdtype='Profile', clean_path=None, preserved=None):
+                           mdtype='Profile', clean_path=None, preserved=None,
+                           stripped_false=None, not_stripped_false=None):
     """Assemble the ``4-merged/`` folder for a plain prune run: copy the clean
     profile, write ``what-is-changed.txt`` (removed dangling references,
     preserved destination-only entries, normalized read-only fields, and manual
@@ -867,7 +895,8 @@ def _finalize_prune_output(sf, result, merge_dir, src_out, original_copy,
         removed_by_type.setdefault(typ, set()).add(member)
     wic_path = write_prune_what_is_changed(
         os.path.join(merge_dir, 'what-is-changed.txt'),
-        removed_by_type, manual_ops, dest_org, normalized, preserved)
+        removed_by_type, manual_ops, dest_org, normalized, preserved,
+        stripped_false=stripped_false, not_stripped_false=not_stripped_false)
     _write_and_report_manual_ops(manual_ops, merge_dir, dest_profile_name,
                                  logger, quiet, mdtype=mdtype)
     return wic_path
@@ -2264,6 +2293,18 @@ def _main():
                             'dropped and listed in the report. With --diff it becomes a '
                             'pure comparison between the current profile and the '
                             'computed full-access profile (no deliverable, no deploy).')
+    g_act.add_argument('--only-true-entries', action='store_true',
+                       help='keep only entries that grant something: every entry '
+                            'whose values are ALL set to their "off" value '
+                            '(enabled=false, all object flags false, '
+                            'readable+editable=false, ...) is REMOVED from the '
+                            'deliverable, so the profile only grants and never '
+                            'turns anything off explicitly (omitting an entry '
+                            'leaves the destination org value untouched). '
+                            'Sections where omission changes a default (tabs, '
+                            'apps, record types, login IP/hours) are never '
+                            'touched and listed in what-is-changed.txt. '
+                            'Profiles only: rejected with --dest-permissionset.')
     g_act.add_argument('--fresh', action='store_true',
                        help='ignore any previous state and restart from the original')
     g_act.add_argument('--avoid-normalize-ro', action='store_true',
@@ -2390,6 +2431,31 @@ def _main():
             sys.exit(2)
         if args.force_license_mismatch:
             print('ERROR: --onniscent and --force-license-mismatch are mutually exclusive.')
+            sys.exit(2)
+
+    # --only-true-entries: grant-only deliverable, Profiles only. Conflicts
+    # with modes that NEED explicit off values (align turns destination-only
+    # entries OFF) or have no deliverable (--diff), and with a PermissionSet
+    # deliverable (on a PS deploy omitting an entry REVOKES it, so stripping
+    # explicit false values would strip real permissions).
+    if args.only_true_entries:
+        if args.dest_permissionset:
+            print('ERROR: --only-true-entries works on Profiles only (-dp), '
+                  'not PermissionSets.')
+            sys.exit(2)
+        if not args.dest_org:
+            print('ERROR: --only-true-entries needs a destination org (prune via '
+                  '1 or via 2), not retrieve only.')
+            sys.exit(2)
+        if args.align_from_source:
+            print('ERROR: --only-true-entries and --align-from-source are mutually '
+                  'exclusive.')
+            sys.exit(2)
+        if args.onniscent:
+            print('ERROR: --only-true-entries and --onniscent are mutually exclusive.')
+            sys.exit(2)
+        if args.diff:
+            print('ERROR: --only-true-entries and --diff are mutually exclusive.')
             sys.exit(2)
 
     # ---------- --onniscent: full-access profile repair (no source) ----------
@@ -2751,6 +2817,8 @@ def _main():
     # destination-only and are preserved the same way.
     deliverable_path = result['common_profile_path']
     preserved = {}
+    stripped_false = {}
+    not_stripped_false = {}
     if result['outcome'] == 'SUCCESS':
         if src_mdtype != dest_mdtype:
             deliverable_path = _convert_prune_deliverable(
@@ -2759,13 +2827,18 @@ def _main():
         deliverable_path, preserved = _preserve_dest_merge(
             sf, args, deliverable_path, dest_profile_name, dest_org, out_dir,
             logger, mdtype=dest_mdtype)
+        if args.only_true_entries:
+            deliverable_path, stripped_false, not_stripped_false = \
+                _strip_false_deliverable(deliverable_path, logger)
 
     # ---------- already clean? (resume short-circuit) ----------
     if result['already_clean'] and not do_deploy:
         _finalize_prune_output(sf, result, merge_dir, src_out, original_copy,
                                dest_profile_name, dest_org, logger, args.quiet,
                                mdtype=dest_mdtype, clean_path=deliverable_path,
-                               preserved=preserved)
+                               preserved=preserved,
+                               stripped_false=stripped_false,
+                               not_stripped_false=not_stripped_false)
         prev = read_report_summary(os.path.join(src_out, 'report.txt'))
         print('Profile "%s" is already clean (previous run: %s). Nothing to do.'
               % (src_profile_name, prev.get('outcome') or 'SUCCESS'))
@@ -2876,6 +2949,9 @@ def _main():
             deliverable_path, preserved = _preserve_dest_merge(
                 sf, args, deliverable_path, dest_profile_name, dest_org,
                 out_dir, logger, mdtype=dest_mdtype)
+            if args.only_true_entries:
+                deliverable_path, stripped_false, not_stripped_false = \
+                    _strip_false_deliverable(deliverable_path, logger)
             new_sig = _sig(deliverable_path)
             if new_sig == prev_sig:
                 result_state = 'DEPLOY_FAILED'
@@ -2910,7 +2986,8 @@ def _main():
     wic_path = _finalize_prune_output(
         sf, report_result, merge_dir, src_out, original_copy,
         dest_profile_name, dest_org, logger, args.quiet, mdtype=dest_mdtype,
-        clean_path=deliverable_path, preserved=preserved)
+        clean_path=deliverable_path, preserved=preserved,
+        stripped_false=stripped_false, not_stripped_false=not_stripped_false)
     logger.log('  OK: what-is-changed written: %s' % _rel(out_dir, wic_path))
 
     # Propagate a non-zero exit code when the prune did not succeed. The

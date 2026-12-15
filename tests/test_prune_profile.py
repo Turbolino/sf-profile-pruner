@@ -22,6 +22,8 @@ from prune_profile.cli import (_check_for_update, _clamp_batch_size,
                               _validate_profile_dry_run,
                               _want_banner)  # noqa: E402
 from prune_profile.retrieve import profile_json_to_xml  # noqa: E402
+from prune_profile.merge import (strip_false_entries,  # noqa: E402
+                                 write_prune_what_is_changed)
 from prune_profile.repair import _sobject_list, build_universe  # noqa: E402
 from prune_profile.sfcli import (is_transient_row_lock,  # noqa: E402
                                  parse_sf_version)
@@ -4710,6 +4712,80 @@ class TestBannerPolicy(unittest.TestCase):
         self.assertFalse(_want_banner(['-so', 'dev', '-sp', 'Sales Rep',
                                        '-do', 'prod', '-dp', 'Sales Rep']))
         self.assertFalse(_want_banner(['-V']))
+
+
+class TestOnlyTrueEntries(unittest.TestCase):
+
+    SYNTH = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
+        '    <classAccesses><apexClass>OffClass</apexClass><enabled>false</enabled></classAccesses>\n'
+        '    <classAccesses><apexClass>OnClass</apexClass><enabled>true</enabled></classAccesses>\n'
+        '    <userPermissions><name>OffPerm</name><enabled>false</enabled></userPermissions>\n'
+        '    <fieldPermissions><field>SampleObj__c.BothOff__c</field><editable>false</editable><readable>false</readable></fieldPermissions>\n'
+        '    <fieldPermissions><field>SampleObj__c.ReadOnly__c</field><editable>false</editable><readable>true</readable></fieldPermissions>\n'
+        '    <objectPermissions><object>AllOff__c</object><allowRead>false</allowRead><allowCreate>false</allowCreate><allowEdit>false</allowEdit><allowDelete>false</allowDelete><viewAllRecords>false</viewAllRecords><modifyAllRecords>false</modifyAllRecords></objectPermissions>\n'
+        '    <objectPermissions><object>PartOn__c</object><allowRead>true</allowRead><allowCreate>false</allowCreate><allowEdit>false</allowEdit><allowDelete>false</allowDelete><viewAllRecords>false</viewAllRecords><modifyAllRecords>false</modifyAllRecords></objectPermissions>\n'
+        '    <tabVisibilities><tab>standard-HiddenTab</tab><visibility>Hidden</visibility></tabVisibilities>\n'
+        '    <applicationVisibilities><application>HiddenApp</application><default>false</default><visible>false</visible></applicationVisibilities>\n'
+        '</Profile>\n'
+    )
+
+    def _run(self):
+        path = os.path.join(tempfile.mkdtemp(), 'p.profile-meta.xml')
+        write_text(path, self.SYNTH)
+        return path
+
+    def test_strips_fully_off_entries(self):
+        path = self._run()
+        stripped, _not = strip_false_entries(path)
+        removed = {(s, m) for s in stripped for m in stripped[s]}
+        self.assertIn(('classAccesses', 'OffClass'), removed)
+        self.assertIn(('userPermissions', 'OffPerm'), removed)
+        self.assertIn(('fieldPermissions', 'SampleObj__c.BothOff__c'), removed)
+        self.assertIn(('objectPermissions', 'AllOff__c'), removed)
+        text = read_text(path)
+        self.assertNotIn('OffClass', text)
+        self.assertNotIn('OffPerm', text)
+        self.assertNotIn('BothOff__c', text)
+        self.assertNotIn('AllOff__c', text)
+
+    def test_keeps_granting_entries(self):
+        path = self._run()
+        strip_false_entries(path)
+        text = read_text(path)
+        self.assertIn('OnClass', text)
+        self.assertIn('ReadOnly__c', text)
+        self.assertIn('PartOn__c', text)
+
+    def test_excluded_sections_reported_but_kept(self):
+        path = self._run()
+        _stripped, not_stripped = strip_false_entries(path)
+        kept = {(s, m) for s in not_stripped for m in not_stripped[s]}
+        self.assertIn(('tabVisibilities', 'standard-HiddenTab'), kept)
+        self.assertIn(('applicationVisibilities', 'HiddenApp'), kept)
+        text = read_text(path)
+        self.assertIn('standard-HiddenTab', text)
+        self.assertIn('HiddenApp', text)
+
+    def test_is_idempotent(self):
+        path = self._run()
+        strip_false_entries(path)
+        stripped2, _not = strip_false_entries(path)
+        self.assertEqual(stripped2, {})
+
+    def test_wic_reports_stripped_and_kept(self):
+        wic = os.path.join(tempfile.mkdtemp(), 'what-is-changed.txt')
+        write_prune_what_is_changed(
+            wic, {}, [], 'testorg',
+            stripped_false={'classAccesses': ['OffClass']},
+            not_stripped_false={'tabVisibilities': ['standard-HiddenTab']})
+        text = read_text(wic)
+        self.assertIn('STRIPPED (--only-true-entries', text)
+        self.assertIn('OffClass', text)
+        self.assertIn('KEPT DESPITE BEING OFF', text)
+        self.assertIn('standard-HiddenTab', text)
+
 
 
 if __name__ == '__main__':
