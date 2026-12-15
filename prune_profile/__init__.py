@@ -125,6 +125,7 @@ from .xmlio import (
     remove_temp_project,
     resolve_error,
     root_metadata_type,
+    sort_canonical,
     strip_blank_lines,
     tostring_xml,
     write_package_xml,
@@ -176,6 +177,7 @@ __all__ = [
     'prepare_work_copy', 'prunable_blocks', 'read_outcome', 'read_report_summary',
     'remove_block',
     'remove_from_list', 'remove_temp_project', 'resolve_error', 'root_metadata_type',
-    'strip_blank_lines', 'tostring_xml', 'write_package_xml', 'write_sfdx_project',
+    'sort_canonical', 'strip_blank_lines', 'tostring_xml', 'write_package_xml',
+    'write_sfdx_project',
     'write_xml', 'filter_ignored_groups', 'etree',
 ]

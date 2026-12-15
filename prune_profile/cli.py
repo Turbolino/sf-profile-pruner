@@ -89,8 +89,8 @@ from .sfcli import (MIN_SF_CLI_VERSION, deploy, describe_object, dry_run,
 from .stage import prune_stage
 from .xmlio import (apply_removals_batch, detect_metadata_type, load_log_entries,
                     normalize_xml_declaration, parse_ignore_package,
-                    read_report_summary, resolve_error, tostring_xml,
-                    write_package_xml, write_sfdx_project)
+                    read_report_summary, resolve_error, sort_canonical,
+                    tostring_xml, write_package_xml, write_sfdx_project)
 
 
 def _rel(base, path):
@@ -962,6 +962,9 @@ def _validate_and_heal_deliverable(sf, args, deliverable_path, profile_name,
     This closes the cross-type gap: a Profile<->PermissionSet conversion was
     previously written to 4-merged WITHOUT ever being validated, so an invalid
     deliverable could exit 0."""
+    # Canonical alphabetical order FIRST: the validation below must see the
+    # exact (sorted) file that gets deployed and committed.
+    sort_canonical(deliverable_path)
     validation, _cf = _validate_profile_dry_run(
         sf, dest_org, deliverable_path, profile_name, args.api_version,
         args.poll_interval, args.job_timeout, logger, out_dir, mdtype=dest_mdtype)
@@ -989,6 +992,7 @@ def _validate_and_heal_deliverable(sf, args, deliverable_path, profile_name,
                               % meta_filename(dest_mdtype, profile_name))
     os.makedirs(os.path.dirname(final_path), exist_ok=True)
     shutil.copyfile(heal_res['common_profile_path'], final_path)
+    sort_canonical(final_path)
     shutil.rmtree(heal_out, ignore_errors=True)
     logger.log('  OK: final deliverable self-healed (%d reference(s) removed)'
                % heal_res['total_removed'])
@@ -1546,6 +1550,7 @@ def _run_alignment(sf, args, out_dir, source_profile_path, src_profile_name,
     merged_path = os.path.join(merge_dir, meta_filename(dest_mdtype, dest_profile_name))
     with open(merged_path, 'wb') as _f:
         _f.write(merged_xml)
+    sort_canonical(merged_path)
 
     # 5. validate the merged profile BEFORE writing any report. If the dry-run
     #    surfaces residual dangling references, self-heal by re-pruning the
@@ -1597,6 +1602,7 @@ def _run_alignment(sf, args, out_dir, source_profile_path, src_profile_name,
             preserve_dest_label=dest_missing, ignore=ignore)
         with open(merged_path, 'wb') as _f:
             _f.write(merged_xml)
+        sort_canonical(merged_path)
         validation, _cf = _validate_profile_dry_run(
             sf, dest_org, merged_path, dest_profile_name, args.api_version,
             args.poll_interval, args.job_timeout, logger, out_dir, mdtype=dest_mdtype)
@@ -2041,6 +2047,9 @@ def _run_onniscent(sf, args, out_dir, logger, ignore=None):
     except OnniscentHealError as e:
         heal_error = e
         final_path = e.path or full_path
+
+    # Canonical alphabetical order for the final deliverable (4-merged + deploy).
+    sort_canonical(final_path)
 
     extra = {
         'standard_profile': standard_profile,

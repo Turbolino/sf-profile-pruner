@@ -234,6 +234,113 @@ def strip_blank_lines(path):
         f.writelines(kept)
 
 
+
+# ---------------------------------------------------------------------------
+# Canonical alphabetical ordering (default on every generated deliverable).
+# ---------------------------------------------------------------------------
+
+# Child that identifies an entry inside a given section: the section's entry
+# containers are ordered by that child's text. Every OTHER sibling group
+# (root sections, the children of an entry, unknown sections) is ordered by
+# element tag name.
+_SORT_KEY_CHILD = {
+    'agentAccesses': 'agentName',
+    'applicationVisibilities': 'application',
+    'categoryGroupVisibilities': 'dataCategoryGroup',
+    'classAccesses': 'apexClass',
+    'customMetadataTypeAccesses': 'name',
+    'customPermissions': 'name',
+    'customSettingAccesses': 'name',
+    'externalDataSourceAccesses': 'externalDataSource',
+    'fieldPermissions': 'field',
+    'flowAccesses': 'flow',
+    'genComputingSummaryDefAccesses': 'configName',
+    'layoutAssignments': 'layout',
+    'loginFlows': 'name',
+    'loginHours': 'weekdayStart',
+    'loginIpRanges': 'startAddress',
+    'objectPermissions': 'object',
+    'pageAccesses': 'apexPage',
+    'recordTypeVisibilities': 'recordType',
+    'servicePresenceStatusAccesses': 'servicePresenceStatus',
+    'tabSettings': 'tab',
+    'tabVisibilities': 'tab',
+    'userPermissions': 'name',
+}
+
+
+def _local_name(tag):
+    """Element tag without the namespace prefix."""
+    return tag.rsplit('}', 1)[-1]
+
+
+def _child_text(el, child):
+    ce = el.find(M + child)
+    return (ce.text or '').strip() if ce is not None else ''
+
+
+def _entry_key(el):
+    """Ordering key of one entry element inside a known section."""
+    local = _local_name(el.tag)
+    key_child = _SORT_KEY_CHILD.get(local)
+    if key_child:
+        return _child_text(el, key_child)
+    if local == 'loginFlows':
+        # A login flow is named by name, flow or visualForcePage depending on
+        # its type: use whichever the element actually carries.
+        return (_child_text(el, 'name') or _child_text(el, 'flow')
+                or _child_text(el, 'visualForcePage'))
+    return ''
+
+
+def _sort_children(parent):
+    """Sort one element's children canonically, bottom-up.
+
+    Descendants are canonicalized FIRST, so the serialization tiebreak of the
+    sort key is itself canonical: the result is a fixpoint and a second run
+    over the same file is a byte-identical no-op. Every child is ordered by
+    its OWN tag: entries of a known profile section by their identifying child
+    (tabs by ``tab``, fields by ``field``, classes by ``apexClass``, ...), any
+    other element by tag name. In a real Profile the sections are virtual
+    groups of root-level entries, so this also yields alphabetical section
+    order at the root.
+    """
+    for ch in parent:
+        _sort_children(ch)
+    children = list(parent)
+    if not children:
+        return
+
+    def key(el):
+        local = _local_name(el.tag)
+        if local in _SORT_KEY_CHILD:
+            return (local, _entry_key(el),
+                    etree.tostring(el, encoding='unicode'))
+        return (local, '', etree.tostring(el, encoding='unicode'))
+
+    children.sort(key=key)
+    # Slice assignment: replace the children in one operation. Indexed
+    # assignment (parent[i] = ch) would first DETACH ch from its old slot and
+    # can then miss the index, corrupting the tree.
+    parent[:] = children
+
+
+def sort_canonical(path):
+    """Rewrite ``path`` in canonical alphabetical order, recursively.
+
+    Every group of sibling elements is ordered: entry containers of a known
+    profile section by their identifying child text (tabs by ``tab``, fields by
+    ``field``, classes by ``apexClass``, user permissions by ``name``, ...);
+    every other sibling group - root sections, the children of an entry,
+    unknown sections - by element tag name. Ties fall back to the serialized
+    element, so the result is fully deterministic: two runs over the same
+    content produce byte-identical output and git diffs stay readable.
+    """
+    root = etree.parse(path).getroot()
+    _sort_children(root)
+    write_xml(path, root)
+
+
 def write_sfdx_project(project_dir, api_version):
     """Write a minimal sfdx-project.json (all `sf project deploy` needs)."""
     os.makedirs(project_dir, exist_ok=True)

@@ -9,6 +9,8 @@ import types
 import unittest
 from unittest import mock
 
+from lxml import etree
+
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import prune_profile as pp  # noqa: E402
@@ -27,6 +29,7 @@ from prune_profile.merge import (strip_false_entries,  # noqa: E402
 from prune_profile.repair import _sobject_list, build_universe  # noqa: E402
 from prune_profile.sfcli import (is_transient_row_lock,  # noqa: E402
                                  parse_sf_version)
+from prune_profile.xmlio import sort_canonical  # noqa: E402
 
 SYNTH = ('<?xml version="1.0" encoding="UTF-8"?>\n'
          '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
@@ -4785,6 +4788,79 @@ class TestOnlyTrueEntries(unittest.TestCase):
         self.assertIn('OffClass', text)
         self.assertIn('KEPT DESPITE BEING OFF', text)
         self.assertIn('standard-HiddenTab', text)
+
+
+
+class TestCanonicalSort(unittest.TestCase):
+
+    UNSORTED = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<Profile xmlns="http://soap.sforce.com/2006/04/metadata">\n'
+        '    <userPermissions>\n'
+        '        <userPermissions><name>PermZ</name><enabled>false</enabled></userPermissions>\n'
+        '        <userPermissions><name>PermA</name><enabled>true</enabled></userPermissions>\n'
+        '    </userPermissions>\n'
+        '    <classAccesses>\n'
+        '        <classAccesses><apexClass>ClassB</apexClass><enabled>true</enabled></classAccesses>\n'
+        '        <classAccesses><apexClass>ClassA</apexClass><enabled>true</enabled></classAccesses>\n'
+        '    </classAccesses>\n'
+        '    <tabVisibilities>\n'
+        '        <tabVisibilities><tab>standard-ZTab</tab><visibility>DefaultOn</visibility></tabVisibilities>\n'
+        '        <tabVisibilities><tab>CustomZTab__c</tab><visibility>DefaultOn</visibility></tabVisibilities>\n'
+        '    </tabVisibilities>\n'
+        '    <fieldPermissions>\n'
+        '        <fieldPermissions><field>SampleObj__c.B__c</field><editable>true</editable><readable>true</readable></fieldPermissions>\n'
+        '        <fieldPermissions><field>SampleObj__c.A__c</field><editable>true</editable><readable>true</readable></fieldPermissions>\n'
+        '    </fieldPermissions>\n'
+        '</Profile>\n'
+    )
+
+    def _sorted(self):
+        path = os.path.join(tempfile.mkdtemp(), 'p.profile-meta.xml')
+        write_text(path, self.UNSORTED)
+        sort_canonical(path)
+        return path
+
+    def test_root_sections_sorted_alphabetically(self):
+        root = etree.parse(self._sorted()).getroot()
+        tags = [c.tag.split('}')[-1] for c in root]
+        self.assertEqual(tags, ['classAccesses', 'fieldPermissions',
+                                'tabVisibilities', 'userPermissions'])
+
+    def test_entries_sorted_by_key_child(self):
+        root = etree.parse(self._sorted()).getroot()
+        classes = [e.findtext('{*}apexClass')
+                   for e in root.findall('{*}classAccesses/{*}classAccesses')]
+        self.assertEqual(classes, ['ClassA', 'ClassB'])
+        fields = [e.findtext('{*}field')
+                  for e in root.findall('{*}fieldPermissions/{*}fieldPermissions')]
+        self.assertEqual(fields, ['SampleObj__c.A__c', 'SampleObj__c.B__c'])
+        perms = [e.findtext('{*}name')
+                 for e in root.findall('{*}userPermissions/{*}userPermissions')]
+        self.assertEqual(perms, ['PermA', 'PermZ'])
+        tabs = [e.findtext('{*}tab')
+                for e in root.findall('{*}tabVisibilities/{*}tabVisibilities')]
+        self.assertEqual(tabs, ['CustomZTab__c', 'standard-ZTab'])
+
+    def test_entry_children_sorted_by_tag(self):
+        root = etree.parse(self._sorted()).getroot()
+        up = root.find('{*}userPermissions/{*}userPermissions')
+        self.assertEqual([c.tag.split('}')[-1] for c in up],
+                         ['enabled', 'name'])
+        fp = root.find('{*}fieldPermissions/{*}fieldPermissions')
+        self.assertEqual([c.tag.split('}')[-1] for c in fp],
+                         ['editable', 'field', 'readable'])
+
+    def test_idempotent_and_deterministic(self):
+        p1 = self._sorted()
+        with open(p1, 'rb') as f:
+            before = f.read()
+        sort_canonical(p1)
+        with open(p1, 'rb') as f:
+            self.assertEqual(before, f.read())
+        p2 = self._sorted()
+        with open(p2, 'rb') as f:
+            self.assertEqual(before, f.read())
 
 
 

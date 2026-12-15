@@ -435,6 +435,11 @@ run/
 
 ### Behaviour details
 
+- **Canonical alphabetical output**: every deliverable the tool generates
+  (`4-merged/` profile, alignment merge, onniscent profile, deploy target)
+  is sorted recursively - sections alphabetically, entries by their key
+  (tab, field, class, ...), children by tag name - so git diffs stay
+  readable across runs. Raw retrieves keep Salesforce's own ordering.
 - **Dry-run by default**: the org is never modified.
 - **Non-blocking admin check**: at startup the tool checks the connecting
   user's profile in the involved org(s); if it is not "System Administrator" it

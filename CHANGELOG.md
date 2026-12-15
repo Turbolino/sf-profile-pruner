@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.24.12] - 2026-12-15
+
+### Changed
+
+- **Canonical alphabetical output (default)**: every deliverable the tool
+  generates (plain prune `4-merged/`, alignment merge, onniscent profile, and
+  the deployed file) is now sorted recursively - root sections alphabetically,
+  each section's entries by their identifying child (tabs by `tab`, fields by
+  `field`, classes by `apexClass`, ...), and every entry's children by tag
+  name. Deterministic order across runs keeps git diffs readable; raw
+  retrieves keep Salesforce's own ordering.
+
 ## [2.24.11] - 2026-12-15
 
 ### Added
